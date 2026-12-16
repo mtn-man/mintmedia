@@ -1791,6 +1791,31 @@ func TestPlan_TableDriven(t *testing.T) {
 			},
 		},
 		{
+			// The only dot in the folder name is the one in the website prefix,
+			// so treating the folder as having a file extension would discard
+			// the whole title.
+			name: "MovieFolder_WebsitePrefixWithNoLaterDot",
+			setup: func(t *testing.T, p *processorImpl) string {
+				t.Helper()
+
+				release := "The Hunger Games Mockingjay Part 2 2015 1080p MAX WEB-DL DDP 5 1 H 265-PiRaTeS"
+				dir := filepath.Join(p.cfg.DropFolder, "www.UIndex.org    -    "+release)
+				writeFile(t, filepath.Join(dir, release+".mkv"), "dummy")
+				return dir
+			},
+			check: func(t *testing.T, _ *processorImpl, _ string, pl Plan, err error) {
+				t.Helper()
+
+				if err != nil {
+					t.Fatalf("Plan() error: %v", err)
+				}
+				want := "The Hunger Games Mockingjay Part 2 (2015)"
+				if pl.MovieTitle != want {
+					t.Fatalf("MovieTitle = %q, want %q", pl.MovieTitle, want)
+				}
+			},
+		},
+		{
 			name: "ShowFile_HyphenatedTitleNotStrippedAsWebsitePrefix",
 			setup: func(t *testing.T, p *processorImpl) string {
 				t.Helper()

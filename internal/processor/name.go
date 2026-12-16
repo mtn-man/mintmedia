@@ -732,8 +732,13 @@ func parseEpisodeRangeComponent(raw string) (season, start, end, idx, matchEnd i
 	return 0, 0, 0, 0, 0, false
 }
 
-func parseMovieFromName(blacklist []*regexp.Regexp, baseName string, fileName string) (title string, year string, err error) {
-	return parseMovieFromNameWithMode(blacklist, baseName, fileName, movieParseFolderFirst)
+func parseMovieFromName(
+	blacklist []*regexp.Regexp,
+	mediaExts map[string]struct{},
+	baseName string,
+	fileName string,
+) (title string, year string, err error) {
+	return parseMovieFromNameWithMode(blacklist, mediaExts, baseName, fileName, movieParseFolderFirst)
 }
 
 type movieParseMode int
@@ -747,31 +752,36 @@ const (
 
 func parseMovieFromNameWithMode(
 	blacklist []*regexp.Regexp,
+	mediaExts map[string]struct{},
 	baseName string,
 	fileName string,
 	mode movieParseMode,
 ) (title string, year string, err error) {
 	if mode == movieParseFileOnly {
-		if t, y, ok := parseMovieOnce(blacklist, fileName); ok {
+		if t, y, ok := parseMovieOnce(blacklist, mediaExts, fileName); ok {
 			return t, y, nil
 		}
 		return "", "", &ParseMovieError{BaseName: baseName, FileName: fileName}
 	}
 
-	if t, y, ok := parseMovieOnce(blacklist, baseName); ok {
+	if t, y, ok := parseMovieOnce(blacklist, mediaExts, baseName); ok {
 		return t, y, nil
 	}
-	if t, y, ok := parseMovieOnce(blacklist, fileName); ok {
+	if t, y, ok := parseMovieOnce(blacklist, mediaExts, fileName); ok {
 		return t, y, nil
 	}
 	return "", "", &ParseMovieError{BaseName: baseName, FileName: fileName}
 }
 
-func parseMovieOnce(blacklist []*regexp.Regexp, raw string) (title string, year string, ok bool) {
+func parseMovieOnce(blacklist []*regexp.Regexp, mediaExts map[string]struct{}, raw string) (title string, year string, ok bool) {
 	year = findYear(raw)
 
-	// Remove extension if present.
-	raw = strings.TrimSuffix(raw, filepath.Ext(raw))
+	// Remove a media file extension if present. raw may be a folder name, where
+	// text after the last dot is usually part of the name ("www.site.org - Title"),
+	// so any other suffix stays.
+	if ext := filepath.Ext(raw); isExtInSet(strings.ToLower(ext), mediaExts) {
+		raw = strings.TrimSuffix(raw, ext)
+	}
 
 	// If year exists, keep only portion before the year occurrence for the title.
 	// Year is always ASCII digits -- no case fold needed.

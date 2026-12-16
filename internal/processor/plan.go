@@ -664,10 +664,11 @@ func planForMain(
 			err   error
 		)
 		if bc.movieMode == movieParseFolderFirst {
-			title, year, err = parseMovieFromName(p.blacklist, filepath.Base(pl.InputPath), pl.MainBaseName)
+			title, year, err = parseMovieFromName(p.blacklist, p.mainExtSet, filepath.Base(pl.InputPath), pl.MainBaseName)
 		} else {
 			title, year, err = parseMovieFromNameWithMode(
 				p.blacklist,
+				p.mainExtSet,
 				filepath.Base(pl.InputPath),
 				pl.MainBaseName,
 				bc.movieMode,

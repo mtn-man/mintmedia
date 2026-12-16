@@ -713,3 +713,26 @@ func TestParseDatedShowFromName(t *testing.T) {
 		})
 	}
 }
+
+func TestParseMovieOnce_StripsOnlyMediaExtensions(t *testing.T) {
+	mediaExts := map[string]struct{}{".mkv": {}, ".mp4": {}}
+
+	tests := []struct {
+		raw  string
+		want string
+	}{
+		{raw: "Some Film.mkv", want: "Some Film"},
+		{raw: "Some Film.MKV", want: "Some Film"},
+		{raw: "Some.Obscure.Film", want: "Some Obscure Film"},
+		{raw: "www.UIndex.org - Some Film", want: "Some Film"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.raw, func(t *testing.T) {
+			title, _, ok := parseMovieOnce(nil, mediaExts, tc.raw)
+			if !ok || title != tc.want {
+				t.Fatalf("parseMovieOnce(%q) = %q, %v; want %q, true", tc.raw, title, ok, tc.want)
+			}
+		})
+	}
+}

@@ -57,7 +57,7 @@ func FuzzParseMovieFromName(f *testing.F) {
 	}
 
 	f.Fuzz(func(t *testing.T, baseName, fileName string) {
-		title, _, err := parseMovieFromName(nil, baseName, fileName)
+		title, _, err := parseMovieFromName(nil, map[string]struct{}{".mkv": {}, ".mp4": {}}, baseName, fileName)
 		if err != nil {
 			return
 		}

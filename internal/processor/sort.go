@@ -71,7 +71,7 @@ func (a sortKey) less(b sortKey) bool {
 
 // parseSortKey derives a sort key from the filename or directory name alone.
 // It calls the filename parsers directly with no filesystem I/O.
-func parseSortKey(blacklist []*regexp.Regexp, path string) (sortKey, error) {
+func parseSortKey(blacklist []*regexp.Regexp, mediaExts map[string]struct{}, path string) (sortKey, error) {
 	name := filepath.Base(path)
 	cat := determineCategoryFromNames(name, name)
 	switch cat {
@@ -85,7 +85,7 @@ func parseSortKey(blacklist []*regexp.Regexp, path string) (sortKey, error) {
 		}
 		return sortKey{tier: tierShow, title: showName, season: season, episode: episode, path: path}, nil
 	default: // CategoryMovie
-		title, year, err := parseMovieFromName(blacklist, name, name)
+		title, year, err := parseMovieFromName(blacklist, mediaExts, name, name)
 		if err != nil {
 			return sortKey{}, err
 		}
@@ -133,7 +133,7 @@ func (p *processorImpl) SortCandidates(ctx context.Context, candidates []Candida
 			}
 		}
 
-		key, err := parseSortKey(p.blacklist, path)
+		key, err := parseSortKey(p.blacklist, p.mainExtSet, path)
 		if err != nil {
 			var pse *ParseShowError
 			var pme *ParseMovieError
