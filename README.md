@@ -10,7 +10,7 @@ Drop a file or folder into the MintDrop folder (typically ~/Downloads/MintDrop) 
 
 Want to automate your entire media workflow?
 
-Run mintmedia as a daemon (`mintmedia -d`) and it watches your drop folder continuously, organizing each file the moment it finishes downloading, ready for media servers like Plex, Infuse, Jellyfin, or any local media player. Optional Transmission integration can automatically clear completed torrents from Transmission's queue once their files are organized.
+Run mintmedia as a daemon (`mintmedia -d`) and it watches your drop folder continuously, organizing each file the moment it finishes downloading, ready for media servers like Plex, Infuse, Jellyfin, or any local media player. Optional Transmission integration can automatically clear completed torrents from Transmission's queue after the daemon organizes new files.
 
 mintmedia leans on an old idea: a tool should do one thing, and do it well.
 
@@ -148,7 +148,7 @@ If a file ended up somewhere unexpected, or a subtitle was left behind, that's t
 
 ## Transmission Integration
 
-mintmedia can optionally clean up after Transmission: once a completed download's files are organized, it removes the finished torrent from Transmission's queue (queue entry only -- your downloaded files are never touched). Enable it by setting `enable_torrent_automation` under `[features]`, then `enabled`, `host`, and `auto_cleanup_completed_torrents` under `[torrent]` in your config -- see `config.example.toml` for the full set of options. Adding magnets to Transmission in the first place is outside mintmedia's scope; use Transmission's own web UI, `transmission-remote`, or a client-side tool of your choice.
+mintmedia can optionally clean up after Transmission: after the daemon organizes a file, it removes **all** completed torrents from Transmission's queue, including ones that are still seeding or that mintmedia did not organize yet. Only queue entries are removed -- your downloaded files are never touched. Enable it by setting `enable_torrent_automation` under `[features]`, then `enabled`, `host`, and `auto_cleanup_completed_torrents` under `[torrent]` in your config -- see `config.example.toml` for the full set of options. Adding magnets to Transmission in the first place is outside mintmedia's scope; use Transmission's own web UI, `transmission-remote`, or a client-side tool of your choice.
 
 ## License
 
