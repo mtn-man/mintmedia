@@ -20,6 +20,17 @@ destination is unavailable are queued and processed once it comes back --
 useful for NAS shares or Tailscale-mounted drives that might not be up the
 moment the daemon starts.
 
+If a sort fails because a library is full, read-only, or disconnected, the
+daemon pauses that library's items and resumes them once it can write there
+again. Items for the other library keep sorting.
+
+Make sure the empty mount folder isn't writable by the user mintmedia runs as.
+Otherwise, files that arrive while the drive is unmounted can be sorted into
+that folder on your local disk. On Linux, a folder created under `/mnt` is
+normally owned by root, so this is already the case unless you changed it or run
+mintmedia as root. Permissions you set while the drive is mounted apply to the
+drive, not to the folder underneath.
+
 ## Keeping the resolution in the filename
 
 `resolution_aware = false` (the default) discards the release resolution once

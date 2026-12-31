@@ -559,6 +559,98 @@ func TestCopyThenReplace_SourceChangedDuringCopy(t *testing.T) {
 	}
 }
 
+func TestCopyThenReplace_UnreadableSourceIsNotDestinationUnavailable(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root can read any file")
+	}
+	root := t.TempDir()
+	src := filepath.Join(root, "src.mkv")
+	writeFile(t, src, "x")
+	if err := os.Chmod(src, 0); err != nil {
+		t.Fatalf("chmod src: %v", err)
+	}
+
+	err := NewRenameOrCopy(Options{}).copyThenReplace(context.Background(), src, filepath.Join(root, "dst.mkv"))
+	if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("copyThenReplace error = %v, want a permission error", err)
+	}
+	if IsDestinationUnavailable(err) {
+		t.Fatalf("IsDestinationUnavailable(%v) = true for a source error", err)
+	}
+}
+
+type failingReader struct{ err error }
+
+func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
+
+func TestCountReader_MarksSourceErrors(t *testing.T) {
+	t.Parallel()
+
+	var copied int64
+	read := func(ctx context.Context, err error) error {
+		_, got := (&countReader{r: failingReader{err}, ctx: ctx, copied: &copied}).Read(make([]byte, 1))
+		return got
+	}
+
+	err := read(context.Background(), syscall.EIO)
+	if !errors.Is(err, syscall.EIO) || IsDestinationUnavailable(err) {
+		t.Fatalf("read error = %v, want EIO not blamed on the destination", err)
+	}
+	// io.Copy compares against io.EOF directly, so it must stay unwrapped.
+	if err := read(context.Background(), io.EOF); err != io.EOF { //nolint:errorlint // identity is the point
+		t.Fatalf("read error = %v, want bare io.EOF", err)
+	}
+}
+
+func TestCopyThenReplace_WriteErrorIsDestinationUnavailable(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	src := filepath.Join(root, "src.mkv")
+	writeFile(t, src, "x")
+
+	xfer := NewRenameOrCopy(Options{})
+	xfer.copyFn = func(io.Writer, io.Reader) (int64, error) {
+		return 0, &os.PathError{Op: "write", Path: "dst", Err: syscall.EIO}
+	}
+	err := xfer.copyThenReplace(context.Background(), src, filepath.Join(root, "dst.mkv"))
+	if !IsDestinationUnavailable(err) {
+		t.Fatalf("IsDestinationUnavailable(%v) = false for a write error", err)
+	}
+	if _, err := os.Stat(src); err != nil {
+		t.Fatalf("source missing after a failed copy: %v", err)
+	}
+}
+
+func TestIsDestinationUnavailable(t *testing.T) {
+	t.Parallel()
+
+	for errno, want := range map[syscall.Errno]bool{
+		syscall.ENOSPC:       true,
+		syscall.EDQUOT:       true,
+		syscall.EACCES:       true,
+		syscall.EPERM:        true,
+		syscall.EROFS:        true,
+		syscall.ESTALE:       true,
+		syscall.ENOTCONN:     true,
+		syscall.ENODEV:       true,
+		syscall.ENXIO:        true,
+		syscall.ETIMEDOUT:    true,
+		syscall.EHOSTDOWN:    true,
+		syscall.EHOSTUNREACH: true,
+		syscall.ENETDOWN:     true,
+		syscall.ENETUNREACH:  true,
+		syscall.EIO:          true,
+		syscall.ENOENT:       false,
+		syscall.EEXIST:       false,
+	} {
+		err := fmt.Errorf("move: %w", &os.PathError{Op: "open", Path: "dst", Err: errno})
+		if got := IsDestinationUnavailable(err); got != want {
+			t.Errorf("IsDestinationUnavailable(%v) = %v, want %v", errno, got, want)
+		}
+	}
+}
+
 func TestMove_ChmodFailure(t *testing.T) {
 	t.Parallel()
 

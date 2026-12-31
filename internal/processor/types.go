@@ -360,7 +360,7 @@ func (e *NoMainMediaFoundError) Unwrap() error {
 
 // DestinationUnavailableError indicates an operation against a destination
 // directory failed because the destination filesystem itself is the problem
-// (out of space, over quota, or permission denied) rather than an ordinary
+// (full, read-only, disconnected, or permission denied) rather than an ordinary
 // one-off failure. It can surface from either Plan (e.g. resolveShowFolder
 // listing an inaccessible ShowsDir) or Apply (creating a destination
 // directory, or moving a main or associated file). Category identifies which

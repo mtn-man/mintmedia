@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -16,16 +17,42 @@ import (
 	"github.com/mtn-man/mintmedia/internal/paths"
 )
 
-// IsDestinationUnavailable reports whether err indicates the destination
-// filesystem itself is the problem (out of space, over quota, or permission
-// denied) rather than an ordinary one-off move failure. Callers can use this
-// to distinguish a systemic destination outage -- worth pausing further
-// writes until it clears -- from a transient or item-specific error.
-func IsDestinationUnavailable(err error) bool {
-	return errors.Is(err, syscall.ENOSPC) ||
-		errors.Is(err, syscall.EDQUOT) ||
-		errors.Is(err, fs.ErrPermission)
+// destinationErrnos are the errors, besides permission denied, that mean a
+// filesystem is unusable for now rather than that one file is a problem.
+var destinationErrnos = []syscall.Errno{
+	syscall.ENOSPC, syscall.EDQUOT, // full
+	syscall.EROFS, // read-only
+	// Stale or disconnected mount.
+	syscall.ESTALE, syscall.ENOTCONN, syscall.ENODEV, syscall.ENXIO,
+	// File server unreachable.
+	syscall.ETIMEDOUT, syscall.EHOSTDOWN, syscall.EHOSTUNREACH, syscall.ENETDOWN, syscall.ENETUNREACH,
+	syscall.EIO, // a soft NFS mount can report a timeout this way
 }
+
+// IsDestinationUnavailable reports whether err indicates the destination
+// filesystem itself is the problem (full, read-only, disconnected, or
+// permission denied) rather than an ordinary one-off move failure. Callers can
+// use this to distinguish a systemic destination outage -- worth pausing
+// further writes until it clears -- from a transient or item-specific error.
+// An error known to come from the source is never a destination outage.
+func IsDestinationUnavailable(err error) bool {
+	var se *sourceError
+	if errors.As(err, &se) {
+		return false
+	}
+	return errors.Is(err, fs.ErrPermission) ||
+		slices.ContainsFunc(destinationErrnos, func(errno syscall.Errno) bool {
+			return errors.Is(err, errno)
+		})
+}
+
+// sourceError marks a failure to read the file being moved. The same errno can
+// come from either side of a move, so the side is recorded where it is known.
+type sourceError struct{ err error }
+
+func (e *sourceError) Error() string { return e.err.Error() }
+
+func (e *sourceError) Unwrap() error { return e.err }
 
 // LibraryFileMode is the mode every file mintmedia moves into the library ends
 // up with: group and other need read so a media server running as a different
@@ -216,6 +243,10 @@ func (t *RenameOrCopy) Move(ctx context.Context, src, dst string) error {
 		return fmt.Errorf("stat destination: %w", err)
 	}
 
+	// SameDevice looks at both sides, so rule out a source problem first.
+	if _, err := os.Lstat(src); err != nil {
+		return &sourceError{fmt.Errorf("stat source file: %w", err)}
+	}
 	same, err := paths.SameDevice(src, filepath.Dir(dst))
 	if err != nil {
 		return err
@@ -248,7 +279,7 @@ func (t *RenameOrCopy) copyThenReplace(ctx context.Context, src, dst string) (re
 	// fields are compared afterwards to catch a writer that is still active.
 	before, err := paths.StampFile(src)
 	if err != nil {
-		return fmt.Errorf("stat source file: %w", err)
+		return &sourceError{fmt.Errorf("stat source file: %w", err)}
 	}
 	total := before.Size
 
@@ -273,7 +304,7 @@ func (t *RenameOrCopy) copyThenReplace(ctx context.Context, src, dst string) (re
 	if err != nil {
 		_ = tmpFile.Close()
 		_ = os.Remove(tmp)
-		return fmt.Errorf("open source file: %w", err)
+		return &sourceError{fmt.Errorf("open source file: %w", err)}
 	}
 	defer func() {
 		if err := in.Close(); err != nil && retErr == nil {
@@ -423,6 +454,9 @@ func (cr *countReader) Read(p []byte) (int, error) {
 	n, err := cr.r.Read(p)
 	if n > 0 {
 		atomic.AddInt64(cr.copied, int64(n))
+	}
+	if err != nil && err != io.EOF { //nolint:errorlint // io.Copy compares against a bare io.EOF
+		err = &sourceError{err}
 	}
 	return n, err
 }

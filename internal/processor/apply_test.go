@@ -656,6 +656,31 @@ func TestApply_MainMoveDiskFull_ReturnsDestinationUnavailableError(t *testing.T)
 	}
 }
 
+type readOnlyTransferer struct{}
+
+func (readOnlyTransferer) Move(_ context.Context, _, dst string) error {
+	return &os.PathError{Op: "open", Path: dst, Err: syscall.EROFS}
+}
+
+func TestApply_ReadOnlyLibrary_ReturnsDestinationUnavailableError(t *testing.T) {
+	t.Parallel()
+	p := newTestProcessorWithExecDeps(t)
+	src := filepath.Join(p.cfg.DropFolder, "Deadwood.S01E01.mkv")
+	writeFile(t, src, "episode")
+
+	pl, err := planOne(t, p, src)
+	if err != nil {
+		t.Fatalf("Plan() error: %v", err)
+	}
+	p.xfer = readOnlyTransferer{}
+
+	_, err = p.Apply(context.Background(), []Plan{pl})
+	var destErr *DestinationUnavailableError
+	if !errors.As(err, &destErr) || destErr.Category != CategoryShow {
+		t.Fatalf("Apply() error = %v, want *DestinationUnavailableError for shows", err)
+	}
+}
+
 func TestApply_AssociatedMoveDiskFull_ReturnsDestinationUnavailableError(t *testing.T) {
 	t.Parallel()
 	p := newTestProcessorWithExecDeps(t)
