@@ -199,7 +199,10 @@ type ProcessDropSummary struct {
 	// with (untagged-release review holds, ambiguous show folders, unparseable
 	// filenames), as distinct from benign duplicate skips.
 	NeedsReview int
-	Errors      int
+	// FoldersNeedReview counts source folders kept for a human to inspect. It
+	// is not part of the file total.
+	FoldersNeedReview int
+	Errors            int
 	// DestDegraded is a subset of Errors: how many of them were caused by a
 	// destination category going degraded mid-run (the triggering item plus
 	// every subsequent item skipped for the same category), rather than an
@@ -235,6 +238,10 @@ func processDropSummaryLine(s ProcessDropSummary) string {
 	if s.NeedsReview > 0 {
 		parts = append(parts, fmt.Sprintf("%d %s", s.NeedsReview,
 			resultformat.Pluralize(s.NeedsReview, "needs review", "need review")))
+	}
+	if s.FoldersNeedReview > 0 {
+		parts = append(parts, fmt.Sprintf("%d %s", s.FoldersNeedReview,
+			resultformat.Pluralize(s.FoldersNeedReview, "folder needs review", "folders need review")))
 	}
 	if s.Errors > 0 {
 		part := fmt.Sprintf("%d %s", s.Errors, resultformat.Pluralize(s.Errors, "error", "errors"))

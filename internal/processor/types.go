@@ -207,6 +207,11 @@ type Result struct {
 	// where the file's content is already safely in the library. Only
 	// meaningful when Applied is false.
 	NeedsReview bool
+
+	// FolderNeedsReview reports that the source folder was kept for a human to
+	// inspect. It is about the folder, not this file, so it can accompany an
+	// applied result, and at most one result per input folder sets it.
+	FolderNeedsReview bool
 }
 
 // PlanIssue captures a skipped path and the associated error.

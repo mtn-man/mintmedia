@@ -99,6 +99,11 @@ to case), or an `.aria2` control file beside the folder. Finished files are
 still sorted. A client that gives unfinished files no such suffix can't be
 detected this way, so enable that option if your client has one.
 
+Media scanning reaches six folders deep. A source folder nested any deeper is
+left in place with a warning that it needs review, since the deeper folders
+were never scanned and may hold unsorted files. The drop-folder run's summary
+line counts such folders separately from files.
+
 ## What's ignored
 
 There's no filename-based ignore list (no "sample" or "trailer" detection),

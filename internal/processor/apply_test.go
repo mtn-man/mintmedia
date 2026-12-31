@@ -293,9 +293,13 @@ func TestApply_SourceCleanupAndUnfinishedDownloads(t *testing.T) {
 		// leftover is relative to the input folder.
 		leftover string
 		wantKept bool
+		wantDeep bool
 	}{
 		{name: "transmission part file", leftover: "Deadwood.S01E02.mkv.part", wantKept: true},
-		{name: "nested qbittorrent file, mixed case", leftover: "a/b/c/d/e/f/g/h/Deadwood.S01E02.mkv.!qB", wantKept: true},
+		{name: "nested qbittorrent file, mixed case", leftover: "a/b/c/d/e/f/Deadwood.S01E02.mkv.!qB", wantKept: true},
+		{name: "video below depth limit", leftover: "a/b/c/d/e/f/g/Deadwood.S01E02.mkv", wantKept: true, wantDeep: true},
+		{name: "part file below depth limit", leftover: "a/b/c/d/e/f/g/h/Deadwood.S01E02.mkv.part", wantKept: true, wantDeep: true},
+		{name: "junk at depth limit", leftover: "a/b/c/d/e/f/release.nfo", wantKept: false},
 		{name: "chrome download, upper case", leftover: "extras.CRDOWNLOAD", wantKept: true},
 		{name: "aria2 control file inside", leftover: "Deadwood.S01E02.mkv.aria2", wantKept: true},
 		{name: "aria2 control file beside folder", leftover: "../Deadwood.S01.aria2", wantKept: true},
@@ -317,8 +321,22 @@ func TestApply_SourceCleanupAndUnfinishedDownloads(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Plan() error: %v", err)
 			}
-			if _, err := p.Apply(context.Background(), []Plan{pl}); err != nil {
+			blockers, err := findCleanupBlockers(context.Background(), inputDir)
+			if err != nil {
+				t.Fatalf("findCleanupBlockers() error: %v", err)
+			}
+			if got := blockers.tooDeep != ""; got != tc.wantDeep {
+				t.Fatalf("tooDeep = %q, want set = %v", blockers.tooDeep, tc.wantDeep)
+			}
+			if got := blockers.incomplete != ""; got != (tc.wantKept && !tc.wantDeep) {
+				t.Fatalf("incomplete = %q, unexpected for this case", blockers.incomplete)
+			}
+			results, err := p.Apply(context.Background(), []Plan{pl})
+			if err != nil {
 				t.Fatalf("Apply() error: %v", err)
+			}
+			if got := results[0].FolderNeedsReview; got != tc.wantDeep {
+				t.Fatalf("FolderNeedsReview = %v, want %v", got, tc.wantDeep)
 			}
 
 			if _, err := os.Stat(pl.DestMainPath); err != nil {

@@ -285,19 +285,29 @@ func applyOne(ctx context.Context, p *processorImpl, pl Plan, assocFailedByInput
 		}
 		// Unfinished files carry no media extension, so they are never part of
 		// the batch: only the folder itself shows they are there.
-		incomplete, err := findIncompleteDownload(pl.InputPath)
+		blockers, err := findCleanupBlockers(ctx, pl.InputPath)
 		if err != nil {
 			logWarn(p, logging.EventProcessorCleanupSkippedFailed, fmt.Sprintf("WARNING  source folder cleanup skipped for %s: %v", pl.InputPath, err), err, logging.Fields{
 				"input_path": pl.InputPath,
 			})
 			return appliedResult(pl), nil
 		}
-		if incomplete != "" {
-			logWarn(p, logging.EventProcessorCleanupSkippedIncomplete, fmt.Sprintf("WARNING  source folder cleanup skipped for %s (unfinished download: %s)", pl.InputPath, filepath.Base(incomplete)), nil, logging.Fields{
+		if blockers.incomplete != "" {
+			logWarn(p, logging.EventProcessorCleanupSkippedIncomplete, fmt.Sprintf("WARNING  source folder cleanup skipped for %s (unfinished download: %s)", pl.InputPath, filepath.Base(blockers.incomplete)), nil, logging.Fields{
 				"input_path":      pl.InputPath,
-				"incomplete_path": incomplete,
+				"incomplete_path": blockers.incomplete,
 			})
 			return appliedResult(pl), nil
+		}
+		if blockers.tooDeep != "" {
+			logWarn(p, logging.EventProcessorCleanupSkippedMaxDepth, fmt.Sprintf("WARNING  source folder needs review: %s (folders nested more than %d deep were not scanned)", pl.InputPath, paths.MaxDepth), nil, logging.Fields{
+				"input_path": pl.InputPath,
+				"deep_path":  blockers.tooDeep,
+				"depth":      paths.MaxDepth,
+			})
+			res := appliedResult(pl)
+			res.FolderNeedsReview = true
+			return res, nil
 		}
 		if err := cleanupSourceDirIfSafe(p, pl.InputPath); err != nil {
 			logWarn(p, logging.EventProcessorCleanupSkippedFailed, fmt.Sprintf("WARNING  source folder cleanup skipped for %s: %v", pl.InputPath, err), err, logging.Fields{

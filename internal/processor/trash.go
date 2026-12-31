@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -33,33 +34,53 @@ func hasIncompleteDownloadSuffix(name string) bool {
 	return false
 }
 
-// findIncompleteDownload returns the path of the first file that marks dir as
-// holding an unfinished download, or "" if there is none. It walks the whole
-// tree, with no depth limit, because trashing dir takes all of it. It also
-// checks for "<dir>.aria2": aria2 keeps the control file for a multi-file
-// torrent beside its folder rather than inside it. An error means dir could not
-// be fully inspected.
-func findIncompleteDownload(dir string) (string, error) {
+// cleanupBlockers is what findCleanupBlockers saw that makes a source folder
+// unsafe to trash. The zero value means nothing was found.
+type cleanupBlockers struct {
+	// incomplete is a file marking an unfinished download.
+	incomplete string
+	// tooDeep is a directory below paths.MaxDepth. Media scanning never looks
+	// inside it, so it may hold files that were never sorted.
+	tooDeep string
+}
+
+// findCleanupBlockers inspects dir before it is trashed, to the same depth that
+// media scanning reaches. It also checks for "<dir>.aria2": aria2 keeps the
+// control file for a multi-file torrent beside its folder rather than inside
+// it. An error means dir could not be fully inspected.
+func findCleanupBlockers(ctx context.Context, dir string) (cleanupBlockers, error) {
+	var found cleanupBlockers
+
 	control := filepath.Clean(dir) + ".aria2"
 	if _, err := os.Lstat(control); err == nil {
-		return control, nil
+		found.incomplete = control
+		return found, nil
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return "", fmt.Errorf("check for download control file: %w", err)
+		return found, fmt.Errorf("check for download control file: %w", err)
 	}
 
-	found := ""
 	err := filepath.WalkDir(dir, func(path string, de fs.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if walkErr != nil {
 			return walkErr
 		}
-		if !de.IsDir() && hasIncompleteDownloadSuffix(de.Name()) {
-			found = path
+		if de.IsDir() {
+			if !paths.WithinMaxDepth(dir, path, paths.MaxDepth) {
+				found.tooDeep = path
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if hasIncompleteDownloadSuffix(de.Name()) {
+			found.incomplete = path
 			return filepath.SkipAll
 		}
 		return nil
 	})
 	if err != nil {
-		return "", fmt.Errorf("scan for unfinished downloads: %w", err)
+		return found, fmt.Errorf("inspect source folder: %w", err)
 	}
 	return found, nil
 }
