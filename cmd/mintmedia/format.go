@@ -93,6 +93,9 @@ func printPlanBody(pl processor.Plan) {
 // PrintResults writes result output to stdout.
 func PrintResults(results []processor.Result) {
 	for _, res := range results {
+		if res.Repeat {
+			continue
+		}
 		fmt.Println(console.ColorizePrefixOut(processDropCompactLine(res, 0)))
 	}
 }
@@ -183,6 +186,9 @@ func PrintProcessDropResults(results []processor.Result, verbose bool, dur time.
 	}
 	if !verbose {
 		for _, res := range results {
+			if res.Repeat {
+				continue
+			}
 			fmt.Println(console.ColorizePrefixOut(processDropCompactLine(res, dur)))
 		}
 		return

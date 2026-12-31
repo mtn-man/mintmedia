@@ -52,7 +52,7 @@ const (
 	DefaultConfigPathRel = ".config/" + DefaultConfigSubpath
 
 	// Defaults (opinionated for reliability).
-	defaultDropSettleDuration    = 3 * time.Second
+	defaultDropSettleDuration    = 10 * time.Second
 	defaultShutdownGraceDuration = 10 * time.Minute
 	defaultShutdownForceTimeout  = 15 * time.Second
 

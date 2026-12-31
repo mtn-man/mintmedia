@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // MaxDepth is the maximum directory depth relative to a scan root.
@@ -120,4 +121,35 @@ const SharedDirMode = 0o755
 // the constant above rather than being restated at each call site.
 func MkdirShared(dir string) error {
 	return os.MkdirAll(dir, SharedDirMode) //nolint:gosec // deliberate: see SharedDirMode
+}
+
+// FileStamp is a file's size and modification time, used to tell whether
+// something is still writing it.
+type FileStamp struct {
+	Size    int64
+	ModTime time.Time
+}
+
+// StampFile returns the current stamp of the file at path.
+func StampFile(path string) (FileStamp, error) {
+	st, err := os.Stat(path)
+	if err != nil {
+		return FileStamp{}, fmt.Errorf("stat %q: %w", path, err)
+	}
+	return FileStamp{Size: st.Size(), ModTime: st.ModTime()}, nil
+}
+
+// Unchanged reports whether the file at path still matches s. A file that can
+// no longer be read counts as changed.
+func (s FileStamp) Unchanged(path string) bool {
+	now, err := StampFile(path)
+	return err == nil && now.Size == s.Size && now.ModTime.Equal(s.ModTime)
+}
+
+// ModifiedWithin reports whether the file was modified less than window ago. A
+// timestamp more than window in the future is taken to be clock skew rather
+// than a recent write. A window of zero or less matches nothing.
+func (s FileStamp) ModifiedWithin(window time.Duration) bool {
+	age := time.Since(s.ModTime)
+	return window > 0 && age < window && age > -window
 }

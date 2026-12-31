@@ -533,6 +533,32 @@ func TestPublishNoReplace_OtherErrorsKeepErrno(t *testing.T) {
 	}
 }
 
+func TestCopyThenReplace_SourceChangedDuringCopy(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	src := filepath.Join(root, "src.mkv")
+	dst := filepath.Join(root, "dst.mkv")
+	writeFile(t, src, "first half")
+
+	xfer := NewRenameOrCopy(Options{})
+	xfer.copyFn = func(w io.Writer, r io.Reader) (int64, error) {
+		n, err := io.Copy(w, r)
+		writeFile(t, src, "first half, second half")
+		return n, err
+	}
+
+	err := xfer.copyThenReplace(context.Background(), src, dst)
+	if !errors.Is(err, ErrSourceChanged) {
+		t.Fatalf("copyThenReplace error = %v, want ErrSourceChanged", err)
+	}
+	if got, err := os.ReadFile(src); err != nil || string(got) != "first half, second half" {
+		t.Fatalf("src = %q, %v, want it intact", got, err)
+	}
+	if left, _ := filepath.Glob(dst + "*"); len(left) != 0 {
+		t.Fatalf("destination files left behind: %v", left)
+	}
+}
+
 // --- humanBytes ---
 
 func TestHumanBytes(t *testing.T) {

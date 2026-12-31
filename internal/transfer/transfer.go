@@ -49,6 +49,10 @@ func IsDestinationExists(err error) bool {
 	return errors.Is(err, ErrDestinationExists)
 }
 
+// ErrSourceChanged is returned by Move when the source was modified while it
+// was being copied, which means something is still writing it.
+var ErrSourceChanged = errors.New("source changed during copy")
+
 // Options configures transfer behavior.
 type Options struct {
 	// Reporter receives structured progress snapshots (preferred for progress bars).
@@ -197,11 +201,13 @@ func (t *RenameOrCopy) copyThenReplace(ctx context.Context, src, dst string) (re
 		return err
 	}
 
-	// Determine total size for progress
-	var total int64 = -1
-	if st, err := os.Stat(src); err == nil && st.Mode().IsRegular() {
-		total = st.Size()
+	// The source's state before copying: its size drives progress, and both
+	// fields are compared afterwards to catch a writer that is still active.
+	before, err := paths.StampFile(src)
+	if err != nil {
+		return fmt.Errorf("stat source file: %w", err)
 	}
+	total := before.Size
 
 	dir := filepath.Dir(dst)
 	base := filepath.Base(dst)
@@ -317,7 +323,7 @@ func (t *RenameOrCopy) copyThenReplace(ctx context.Context, src, dst string) (re
 		copied: &copied,
 	}
 
-	_, copyErr := t.copier()(out, cr)
+	written, copyErr := t.copier()(out, cr)
 	syncErr := out.Sync()
 	closeErr := out.Close()
 
@@ -329,6 +335,10 @@ func (t *RenameOrCopy) copyThenReplace(ctx context.Context, src, dst string) (re
 	}
 	if closeErr != nil {
 		return fmt.Errorf("close temp file: %w", closeErr)
+	}
+
+	if !before.Unchanged(src) || written != before.Size {
+		return fmt.Errorf("%w: %s", ErrSourceChanged, src)
 	}
 
 	// Publish the temp at the library mode: os.CreateTemp makes it 0o600 and the

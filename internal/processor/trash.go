@@ -22,16 +22,22 @@ func trashHomeDir() (string, error) {
 
 // incompleteDownloadSuffixes are the lowercase suffixes download clients put on
 // files they are still writing, or on the control files that track them.
-var incompleteDownloadSuffixes = []string{".part", ".!qb", ".crdownload", ".aria2"}
+var incompleteDownloadSuffixes = []string{".part", ".!qb", ".crdownload", aria2ControlSuffix}
 
-func hasIncompleteDownloadSuffix(name string) bool {
-	name = strings.ToLower(name)
+// aria2ControlSuffix marks aria2's control file, which sits beside a download
+// under its final name and is removed once the download completes.
+const aria2ControlSuffix = ".aria2"
+
+// trimIncompleteDownloadSuffix returns name without its incomplete-download
+// suffix, reporting whether it had one.
+func trimIncompleteDownloadSuffix(name string) (string, bool) {
+	lower := strings.ToLower(name)
 	for _, suffix := range incompleteDownloadSuffixes {
-		if strings.HasSuffix(name, suffix) {
-			return true
+		if strings.HasSuffix(lower, suffix) {
+			return name[:len(name)-len(suffix)], true
 		}
 	}
-	return false
+	return name, false
 }
 
 // cleanupBlockers is what findCleanupBlockers saw that makes a source folder
@@ -51,7 +57,7 @@ type cleanupBlockers struct {
 func findCleanupBlockers(ctx context.Context, dir string) (cleanupBlockers, error) {
 	var found cleanupBlockers
 
-	control := filepath.Clean(dir) + ".aria2"
+	control := filepath.Clean(dir) + aria2ControlSuffix
 	if _, err := os.Lstat(control); err == nil {
 		found.incomplete = control
 		return found, nil
@@ -73,7 +79,7 @@ func findCleanupBlockers(ctx context.Context, dir string) (cleanupBlockers, erro
 			}
 			return nil
 		}
-		if hasIncompleteDownloadSuffix(de.Name()) {
+		if _, marker := trimIncompleteDownloadSuffix(de.Name()); marker {
 			found.incomplete = path
 			return filepath.SkipAll
 		}

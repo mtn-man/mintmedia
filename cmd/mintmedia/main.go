@@ -362,6 +362,7 @@ func newGoProcessor(res *config.Resolved, logger logging.Logger) (processor.Proc
 		MediaTagBlacklist:        res.MediaTagBlacklist,
 		ResolutionAware:          res.ResolutionAware,
 		PreserveEpisodeTitles:    res.PreserveEpisodeTitles,
+		MinSourceAge:             res.DropSettleDuration,
 	}
 
 	xfer := transfer.NewRenameOrCopy(transfer.Options{

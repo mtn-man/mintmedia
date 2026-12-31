@@ -75,7 +75,9 @@ history_file = "history.jsonl"
 
 
 [watch]
-drop_settle_duration = "3s"
+# How long a file must be left unmodified before it is sorted, in every mode.
+# The daemon also waits this long after the last change in the drop folder.
+drop_settle_duration = "10s"
 
 [media]
 # Main media file extensions (movies/episodes)

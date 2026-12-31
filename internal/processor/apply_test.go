@@ -10,6 +10,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/mtn-man/mintmedia/internal/logging"
 	"github.com/mtn-man/mintmedia/internal/transfer"
@@ -294,15 +295,21 @@ func TestApply_SourceCleanupAndUnfinishedDownloads(t *testing.T) {
 		leftover string
 		wantKept bool
 		wantDeep bool
+		// wantHeld means nothing is sorted: a media file is still being written.
+		wantHeld bool
+		// stale backdates the leftover past MinSourceAge.
+		stale bool
 	}{
-		{name: "transmission part file", leftover: "Deadwood.S01E02.mkv.part", wantKept: true},
-		{name: "nested qbittorrent file, mixed case", leftover: "a/b/c/d/e/f/Deadwood.S01E02.mkv.!qB", wantKept: true},
+		{name: "transmission part file", leftover: "Deadwood.S01E02.mkv.part", wantKept: true, wantHeld: true},
+		{name: "nested qbittorrent file, mixed case", leftover: "a/b/c/d/e/f/Deadwood.S01E02.mkv.!qB", wantKept: true, wantHeld: true},
 		{name: "video below depth limit", leftover: "a/b/c/d/e/f/g/Deadwood.S01E02.mkv", wantKept: true, wantDeep: true},
 		{name: "part file below depth limit", leftover: "a/b/c/d/e/f/g/h/Deadwood.S01E02.mkv.part", wantKept: true, wantDeep: true},
 		{name: "junk at depth limit", leftover: "a/b/c/d/e/f/release.nfo", wantKept: false},
 		{name: "chrome download, upper case", leftover: "extras.CRDOWNLOAD", wantKept: true},
-		{name: "aria2 control file inside", leftover: "Deadwood.S01E02.mkv.aria2", wantKept: true},
-		{name: "aria2 control file beside folder", leftover: "../Deadwood.S01.aria2", wantKept: true},
+		{name: "aria2 control file inside", leftover: "Deadwood.S01E02.mkv.aria2", wantKept: true, wantHeld: true},
+		{name: "aria2 control file beside folder", leftover: "../Deadwood.S01.aria2", wantKept: true, wantHeld: true},
+		{name: "stale part file", leftover: "Deadwood.S01E02.mkv.part", wantKept: true, stale: true},
+		{name: "stale aria2 control file", leftover: "Deadwood.S01E02.mkv.aria2", wantKept: true, wantHeld: true, stale: true},
 		{name: "ordinary junk", leftover: "release.nfo", wantKept: false},
 		{name: "suffix only mid-name", leftover: "Deadwood.part.1.txt", wantKept: false},
 	}
@@ -316,6 +323,11 @@ func TestApply_SourceCleanupAndUnfinishedDownloads(t *testing.T) {
 			writeFile(t, filepath.Join(inputDir, "Deadwood.S01E01.mkv"), "episode")
 			leftover := filepath.Join(inputDir, filepath.FromSlash(tc.leftover))
 			writeFile(t, leftover, "leftover")
+			p.cfg.MinSourceAge = time.Minute
+			setModTime(t, filepath.Join(inputDir, "Deadwood.S01E01.mkv"), -time.Hour)
+			if tc.stale {
+				setModTime(t, leftover, -time.Hour)
+			}
 
 			pl, err := planOne(t, p, inputDir)
 			if err != nil {
@@ -339,8 +351,11 @@ func TestApply_SourceCleanupAndUnfinishedDownloads(t *testing.T) {
 				t.Fatalf("FolderNeedsReview = %v, want %v", got, tc.wantDeep)
 			}
 
-			if _, err := os.Stat(pl.DestMainPath); err != nil {
-				t.Fatalf("finished episode not sorted: %v", err)
+			if results[0].Unfinished != tc.wantHeld {
+				t.Fatalf("Unfinished = %v, want %v", results[0].Unfinished, tc.wantHeld)
+			}
+			if _, err := os.Stat(pl.DestMainPath); (err == nil) == tc.wantHeld {
+				t.Fatalf("destination stat error = %v, want sorted only when not held", err)
 			}
 			_, err = os.Stat(inputDir)
 			if tc.wantKept {
@@ -382,6 +397,155 @@ func TestApply_UnreadableSubfolder_SkipsCleanup(t *testing.T) {
 	}
 	if _, err := os.Stat(inputDir); err != nil {
 		t.Fatalf("input dir removed despite unreadable subfolder: %v", err)
+	}
+}
+
+func TestApply_MinSourceAge(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		modTime time.Duration // relative to now
+		wantRun bool
+	}{
+		{name: "just written", modTime: 0, wantRun: false},
+		{name: "quiet long enough", modTime: -time.Hour, wantRun: true},
+		{name: "far in the future", modTime: time.Hour, wantRun: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			p := newTestProcessorWithExecDeps(t)
+			p.cfg.MinSourceAge = time.Minute
+			src := filepath.Join(p.cfg.DropFolder, "Deadwood.S01E01.mkv")
+			writeFile(t, src, "episode")
+			setModTime(t, src, tc.modTime)
+
+			pl, err := planOne(t, p, src)
+			if err != nil {
+				t.Fatalf("Plan() error: %v", err)
+			}
+			results, err := p.Apply(context.Background(), []Plan{pl})
+			if err != nil {
+				t.Fatalf("Apply() error: %v", err)
+			}
+			if results[0].Applied != tc.wantRun || results[0].Unfinished == tc.wantRun {
+				t.Fatalf("Applied = %v, Unfinished = %v, want applied %v", results[0].Applied, results[0].Unfinished, tc.wantRun)
+			}
+			if _, err := os.Stat(src); (err == nil) == tc.wantRun {
+				t.Fatalf("source stat error = %v, want it kept only when not applied", err)
+			}
+		})
+	}
+}
+
+func TestApply_UnfinishedFileHoldsWholeFolder(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		// second is the file that is not ready.
+		second string
+	}{
+		{name: "recently written", second: "Beta (2005).mkv"},
+		{name: "part file being written", second: "Beta (2005).mkv.part"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			p := newTestProcessorWithExecDeps(t)
+			p.cfg.MinSourceAge = time.Minute
+			inputDir := filepath.Join(p.cfg.DropFolder, "Great Collection (2001)")
+			first := filepath.Join(inputDir, "Alpha (1999).mkv")
+			second := filepath.Join(inputDir, tc.second)
+			final := filepath.Join(inputDir, "Beta (2005).mkv")
+			writeFile(t, first, "one")
+			setModTime(t, first, -time.Hour)
+			writeFile(t, second, "two")
+
+			apply := func() []Result {
+				plans, err := p.Plan(context.Background(), Request{InputPath: inputDir})
+				if err != nil {
+					t.Fatalf("Plan() error: %v", err)
+				}
+				results, err := p.Apply(context.Background(), plans)
+				if err != nil {
+					t.Fatalf("Apply() error: %v", err)
+				}
+				return results
+			}
+
+			for i, r := range apply() {
+				if !r.Unfinished || r.Applied {
+					t.Fatalf("result = %+v, want unfinished", r)
+				}
+				if r.Repeat != (i > 0) {
+					t.Fatalf("result %d Repeat = %v, want one report per folder", i, r.Repeat)
+				}
+				if len(r.WaitingOn) != 1 || r.WaitingOn[0] != second {
+					t.Fatalf("WaitingOn = %v, want %s", r.WaitingOn, second)
+				}
+			}
+			if _, err := os.Stat(first); err != nil {
+				t.Fatalf("finished file moved while its folder was held: %v", err)
+			}
+
+			if err := os.Rename(second, final); err != nil {
+				t.Fatalf("rename: %v", err)
+			}
+			setModTime(t, final, -time.Hour)
+
+			results := apply()
+			if len(results) != 2 {
+				t.Fatalf("expected 2 results, got %d", len(results))
+			}
+			for _, r := range results {
+				if !r.Applied {
+					t.Fatalf("result = %+v, want applied", r)
+				}
+			}
+			// Named from its own filename, as part of a batch, not from the folder.
+			if got := filepath.Base(results[1].Plan.DestMainPath); got != "Beta (2005).mkv" {
+				t.Fatalf("second file sorted as %q", got)
+			}
+		})
+	}
+}
+
+func TestApply_SourceChangedDuringRemuxIsLeftInPlace(t *testing.T) {
+	t.Parallel()
+
+	p := newTestProcessorWithExecDeps(t)
+	src := filepath.Join(p.cfg.DropFolder, "Deadwood.S01E01.mkv")
+	writeFile(t, src, "first half")
+	p.metaTagger = &fakeMetaTagger{onCall: func() { writeFile(t, src, "first half, second half") }}
+
+	pl, err := planOne(t, p, src)
+	if err != nil {
+		t.Fatalf("Plan() error: %v", err)
+	}
+	results, err := p.Apply(context.Background(), []Plan{pl})
+	if err != nil {
+		t.Fatalf("Apply() error: %v", err)
+	}
+	if !results[0].Unfinished || results[0].Applied {
+		t.Fatalf("result = %+v, want unfinished", results[0])
+	}
+	if got, err := os.ReadFile(src); err != nil || string(got) != "first half, second half" {
+		t.Fatalf("src = %q, %v, want it intact", got, err)
+	}
+	if _, err := os.Stat(pl.DestMainPath); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("destination should not exist, stat error = %v", err)
+	}
+}
+
+func setModTime(t *testing.T, path string, offset time.Duration) {
+	t.Helper()
+	at := time.Now().Add(offset)
+	if err := os.Chtimes(path, at, at); err != nil {
+		t.Fatalf("chtimes %s: %v", path, err)
 	}
 }
 
