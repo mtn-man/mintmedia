@@ -12,8 +12,8 @@ type Config struct {
 	Watch        Watch        `toml:"watch"`
 	// Deprecated: clipboard polling was removed. This section is accepted and
 	// ignored (Load emits a deprecation warning when it's present) so existing
-	// config files keep loading for one more release; both the field and the
-	// warning are dropped in the release after next. Do not wire it into Resolved.
+	// config files keep loading until v0.3.0, which drops both the field and the
+	// warning. Do not wire it into Resolved.
 	Clipboard Clipboard `toml:"clipboard"`
 	Torrent   Torrent   `toml:"torrent"`
 	Media     Media     `toml:"media"`
@@ -176,8 +176,8 @@ type Resolved struct {
 	DeferDestinationChecks bool
 
 	// ClipboardSectionDeprecated is true when the config file still has a
-	// [clipboard] section (removed in this release, see Config.Clipboard).
+	// [clipboard] section (no longer used, see Config.Clipboard).
 	// Callers should warn the user once per run; the field and the section
-	// it detects are both dropped in the release after next.
+	// it detects are both dropped in v0.3.0.
 	ClipboardSectionDeprecated bool
 }

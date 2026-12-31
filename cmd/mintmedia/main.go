@@ -187,7 +187,7 @@ func main() {
 	}
 	if resolved.ClipboardSectionDeprecated {
 		fmt.Fprintln(os.Stderr, console.ColorizePrefixErr(fmt.Sprintf(
-			"WARNING  [clipboard] in %s is deprecated and no longer does anything; it will be rejected as an unknown config key in the next release -- remove it",
+			"WARNING  [clipboard] in %s is deprecated and no longer does anything; it will be rejected as an unknown config key in v0.3.0 -- remove it",
 			resolved.ConfigPathAbs,
 		)))
 	}
