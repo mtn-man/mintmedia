@@ -64,9 +64,9 @@ When mintmedia processes a file or folder, it:
 2. Figures out whether it's a movie or a show from the filename
 3. Parses the title, year, and season/episode information
 4. Moves everything -- main file and any subtitles -- to the right destination with a clean name
-5. If the input was a folder and everything moved successfully, sends it to Trash (using whatever trash mechanism your OS provides)
+5. If the input was a folder and everything moved successfully, sends it, along with any other files still in it, to Trash (using whatever trash mechanism your OS provides)
 
-If a subtitle or other accompanying file can't be moved, the main media is still moved and you'll see a warning. The source folder is left in place if anything was left behind.
+If a subtitle or other accompanying file can't be moved, the main media is still moved and you'll see a warning. The source folder is left in place if anything was skipped or failed to move, or if it still holds an [unfinished download](docs/folder-processing.md#cleanup).
 
 Use `--plan` to preview what mintmedia would do without touching anything -- see [CLI Reference](#cli-reference) for the path syntax.
 

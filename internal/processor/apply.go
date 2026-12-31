@@ -283,6 +283,22 @@ func applyOne(ctx context.Context, p *processorImpl, pl Plan, assocFailedByInput
 			})
 			return appliedResult(pl), nil
 		}
+		// Unfinished files carry no media extension, so they are never part of
+		// the batch: only the folder itself shows they are there.
+		incomplete, err := findIncompleteDownload(pl.InputPath)
+		if err != nil {
+			logWarn(p, logging.EventProcessorCleanupSkippedFailed, fmt.Sprintf("WARNING  source folder cleanup skipped for %s: %v", pl.InputPath, err), err, logging.Fields{
+				"input_path": pl.InputPath,
+			})
+			return appliedResult(pl), nil
+		}
+		if incomplete != "" {
+			logWarn(p, logging.EventProcessorCleanupSkippedIncomplete, fmt.Sprintf("WARNING  source folder cleanup skipped for %s (unfinished download: %s)", pl.InputPath, filepath.Base(incomplete)), nil, logging.Fields{
+				"input_path":      pl.InputPath,
+				"incomplete_path": incomplete,
+			})
+			return appliedResult(pl), nil
+		}
 		if err := cleanupSourceDirIfSafe(p, pl.InputPath); err != nil {
 			logWarn(p, logging.EventProcessorCleanupSkippedFailed, fmt.Sprintf("WARNING  source folder cleanup skipped for %s: %v", pl.InputPath, err), err, logging.Fields{
 				"input_path": pl.InputPath,

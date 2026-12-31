@@ -88,14 +88,21 @@ never fall back to folder-name parsing, even in single-movie mode.
 
 ## Cleanup
 
-Once every file in a folder has moved successfully with no issues, the
-now-empty source folder is sent to Trash. If anything was skipped or failed
--- a stray unparseable file, a subtitle that couldn't be moved, non-media
-files left behind -- the source folder is left in place so nothing is lost.
+Once every file in a folder has moved successfully with no issues, the source
+folder is sent to Trash, along with any other files still in it. If anything
+was skipped or failed -- a stray unparseable file, a duplicate, a subtitle
+that couldn't be moved -- the source folder is left in place.
+
+The folder is also left in place if it holds an unfinished download: a file
+ending in `.part`, `.!qB`, `.crdownload`, or `.aria2` (matched without regard
+to case), or an `.aria2` control file beside the folder. Finished files are
+still sorted. A client that gives unfinished files no such suffix can't be
+detected this way, so enable that option if your client has one.
 
 ## What's ignored
 
 There's no filename-based ignore list (no "sample" or "trailer" detection),
 by design. Filtering is purely by extension: anything not in
 `main_media_extensions` or `associated_file_extensions` -- `.nfo`, images,
-`.txt`, samples, etc. -- is silently left untouched in the source folder.
+`.txt`, samples, etc. -- is silently left in the source folder, and goes to
+Trash with it when the folder is cleaned up.

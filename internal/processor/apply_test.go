@@ -285,6 +285,88 @@ func TestApply_AssociatedMoveFailure_SkipsCleanup(t *testing.T) {
 	}
 }
 
+func TestApply_SourceCleanupAndUnfinishedDownloads(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		// leftover is relative to the input folder.
+		leftover string
+		wantKept bool
+	}{
+		{name: "transmission part file", leftover: "Deadwood.S01E02.mkv.part", wantKept: true},
+		{name: "nested qbittorrent file, mixed case", leftover: "a/b/c/d/e/f/g/h/Deadwood.S01E02.mkv.!qB", wantKept: true},
+		{name: "chrome download, upper case", leftover: "extras.CRDOWNLOAD", wantKept: true},
+		{name: "aria2 control file inside", leftover: "Deadwood.S01E02.mkv.aria2", wantKept: true},
+		{name: "aria2 control file beside folder", leftover: "../Deadwood.S01.aria2", wantKept: true},
+		{name: "ordinary junk", leftover: "release.nfo", wantKept: false},
+		{name: "suffix only mid-name", leftover: "Deadwood.part.1.txt", wantKept: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			p := newTestProcessorWithExecDeps(t)
+			inputDir := filepath.Join(p.cfg.DropFolder, "Deadwood.S01")
+			writeFile(t, filepath.Join(inputDir, "Deadwood.S01E01.mkv"), "episode")
+			leftover := filepath.Join(inputDir, filepath.FromSlash(tc.leftover))
+			writeFile(t, leftover, "leftover")
+
+			pl, err := planOne(t, p, inputDir)
+			if err != nil {
+				t.Fatalf("Plan() error: %v", err)
+			}
+			if _, err := p.Apply(context.Background(), []Plan{pl}); err != nil {
+				t.Fatalf("Apply() error: %v", err)
+			}
+
+			if _, err := os.Stat(pl.DestMainPath); err != nil {
+				t.Fatalf("finished episode not sorted: %v", err)
+			}
+			_, err = os.Stat(inputDir)
+			if tc.wantKept {
+				if err != nil {
+					t.Fatalf("input dir removed despite %s: %v", tc.leftover, err)
+				}
+				if _, err := os.Stat(leftover); err != nil {
+					t.Fatalf("leftover missing: %v", err)
+				}
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("input dir should have been trashed, stat error = %v", err)
+			}
+		})
+	}
+}
+
+func TestApply_UnreadableSubfolder_SkipsCleanup(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root can read any directory")
+	}
+
+	p := newTestProcessorWithExecDeps(t)
+	inputDir := filepath.Join(p.cfg.DropFolder, "Deadwood.S01")
+	writeFile(t, filepath.Join(inputDir, "Deadwood.S01E01.mkv"), "episode")
+	locked := filepath.Join(inputDir, "locked")
+	mkdirAll(t, locked)
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatalf("chmod: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+
+	pl, err := planOne(t, p, inputDir)
+	if err != nil {
+		t.Fatalf("Plan() error: %v", err)
+	}
+	if _, err := p.Apply(context.Background(), []Plan{pl}); err != nil {
+		t.Fatalf("Apply() error: %v", err)
+	}
+	if _, err := os.Stat(inputDir); err != nil {
+		t.Fatalf("input dir removed despite unreadable subfolder: %v", err)
+	}
+}
+
 func TestApply_MainMoveCleanupFailureIsNonFatal(t *testing.T) {
 	t.Parallel()
 	p := newTestProcessorWithExecDeps(t)

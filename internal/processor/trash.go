@@ -1,7 +1,9 @@
 package processor
 
 import (
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +17,51 @@ func trashHomeDir() (string, error) {
 		return "", fmt.Errorf("resolve home dir: %w", err)
 	}
 	return home, nil
+}
+
+// incompleteDownloadSuffixes are the lowercase suffixes download clients put on
+// files they are still writing, or on the control files that track them.
+var incompleteDownloadSuffixes = []string{".part", ".!qb", ".crdownload", ".aria2"}
+
+func hasIncompleteDownloadSuffix(name string) bool {
+	name = strings.ToLower(name)
+	for _, suffix := range incompleteDownloadSuffixes {
+		if strings.HasSuffix(name, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// findIncompleteDownload returns the path of the first file that marks dir as
+// holding an unfinished download, or "" if there is none. It walks the whole
+// tree, with no depth limit, because trashing dir takes all of it. It also
+// checks for "<dir>.aria2": aria2 keeps the control file for a multi-file
+// torrent beside its folder rather than inside it. An error means dir could not
+// be fully inspected.
+func findIncompleteDownload(dir string) (string, error) {
+	control := filepath.Clean(dir) + ".aria2"
+	if _, err := os.Lstat(control); err == nil {
+		return control, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("check for download control file: %w", err)
+	}
+
+	found := ""
+	err := filepath.WalkDir(dir, func(path string, de fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if !de.IsDir() && hasIncompleteDownloadSuffix(de.Name()) {
+			found = path
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	if err != nil {
+		return "", fmt.Errorf("scan for unfinished downloads: %w", err)
+	}
+	return found, nil
 }
 
 // cleanupSourceDirIfSafe moves inputPath to Trash when it is safe to do so:
