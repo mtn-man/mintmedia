@@ -10,6 +10,15 @@ import (
 	"strings"
 )
 
+// tempFilePrefix starts the name of every retitled temp file, which is written
+// beside its source and so can sit in the drop folder.
+const tempFilePrefix = ".mmtag-tmp-"
+
+// IsTempFile reports whether name is a tagger temp file rather than real media.
+func IsTempFile(name string) bool {
+	return strings.HasPrefix(name, tempFilePrefix)
+}
+
 // maxCapturedStderr bounds how much of ffmpeg's stderr tailWriter retains.
 // ffmpeg's stderr is normally just a rolling progress line, but scene-release
 // files with malformed timestamps can make it repeat a per-packet warning
@@ -88,7 +97,7 @@ func (t *FFmpegTagger) WriteTitleToFile(ctx context.Context, src, title string) 
 	// built from the (possibly very long, scene-release-style) original
 	// basename, which could otherwise push the temp path past common
 	// filesystem filename-length limits.
-	tmpFile, err := os.CreateTemp(dir, ".mmtag-tmp-*"+ext)
+	tmpFile, err := os.CreateTemp(dir, tempFilePrefix+"*"+ext)
 	if err != nil {
 		return "", fmt.Errorf("create temp file: %w", err)
 	}

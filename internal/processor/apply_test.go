@@ -1529,3 +1529,22 @@ func TestApply_ResolutionAware_DifferentResolution_EmitsAlongsideInfo(t *testing
 		t.Fatalf("Apply INFO notice missing; want %q; console:\n%s", want, consoleBuf.String())
 	}
 }
+
+func TestListMainMediaFromDirSkipsTaggerTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	media := filepath.Join(dir, "Movie.2020.mkv")
+	for _, path := range []string{media, filepath.Join(dir, ".mmtag-tmp-1547280406.mkv")} {
+		if err := os.WriteFile(path, []byte("x"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+	p := &processorImpl{mainExtSet: map[string]struct{}{".mkv": {}}}
+
+	got, _, err := listMainMediaFromDir(context.Background(), p, dir)
+	if err != nil {
+		t.Fatalf("listMainMediaFromDir error: %v", err)
+	}
+	if len(got) != 1 || got[0] != media {
+		t.Fatalf("listMainMediaFromDir = %q, want only %q", got, media)
+	}
+}

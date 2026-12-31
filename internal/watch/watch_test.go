@@ -161,6 +161,7 @@ func TestIsIgnorableDropEntry(t *testing.T) {
 		{name: ".localized", want: true},
 		{name: "desktop.ini", want: true},
 		{name: "._metadata", want: true},
+		{name: ".mmtag-tmp-1547280406.mkv", want: true},
 		{name: "movie.mkv", want: false},
 	}
 

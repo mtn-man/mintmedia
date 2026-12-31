@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/mtn-man/mintmedia/internal/logging"
+	"github.com/mtn-man/mintmedia/internal/metadata"
 	"github.com/mtn-man/mintmedia/internal/paths"
 	"github.com/mtn-man/mintmedia/internal/transfer"
 )
@@ -241,7 +242,7 @@ func listMainMediaFromDir(ctx context.Context, p *processorImpl, dir string) ([]
 		}
 
 		e := strings.ToLower(filepath.Ext(path))
-		if !isExtInSet(e, p.mainExtSet) || isPromoFile(path) {
+		if !isExtInSet(e, p.mainExtSet) || isPromoFile(path) || metadata.IsTempFile(de.Name()) {
 			return nil
 		}
 		mainPaths = append(mainPaths, path)
