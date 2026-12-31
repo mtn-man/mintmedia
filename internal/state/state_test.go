@@ -1,26 +1,15 @@
 package state
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 )
-
-// deadPID spawns a trivial child process, waits for it to exit, and returns
-// its PID -- guaranteed not to be alive, unlike a magic-number PID that
-// could coincidentally collide with a real process in CI.
-func deadPID(t *testing.T) int {
-	t.Helper()
-	cmd := exec.Command("true")
-	if err := cmd.Run(); err != nil {
-		t.Fatalf("spawn helper process: %v", err)
-	}
-	return cmd.Process.Pid
-}
 
 func TestAcquireLock_BasicAndRelease(t *testing.T) {
 	root := t.TempDir()
@@ -47,8 +36,8 @@ func TestAcquireLock_BasicAndRelease(t *testing.T) {
 	if err := release(); err != nil {
 		t.Fatalf("release error: %v", err)
 	}
-	if _, err := os.Stat(lockPath); !os.IsNotExist(err) {
-		t.Fatalf("expected lock file to be removed, stat err=%v", err)
+	if _, running, err := CheckLock(lockPath); err != nil || running {
+		t.Fatalf("CheckLock after release = %v, %v, want not running", running, err)
 	}
 
 	release2, err := AcquireLock(lockPath)
@@ -60,52 +49,87 @@ func TestAcquireLock_BasicAndRelease(t *testing.T) {
 	}
 }
 
-func TestAcquireLock_StaleLockRemovedAndRetried(t *testing.T) {
-	root := t.TempDir()
-	lockPath := filepath.Join(root, "mintmedia.lock")
-
-	pid := deadPID(t)
-	contents := fmt.Sprintf("pid=%d\nstarted=%s\n", pid, time.Now().Format(time.RFC3339))
-	if err := os.WriteFile(lockPath, []byte(contents), 0o644); err != nil {
-		t.Fatalf("write stale lock: %v", err)
-	}
-
-	release, err := AcquireLock(lockPath)
-	if err != nil {
-		t.Fatalf("AcquireLock over stale lock: %v", err)
-	}
-	defer func() { _ = release() }()
-
-	b, err := os.ReadFile(lockPath)
-	if err != nil {
-		t.Fatalf("read lock file: %v", err)
-	}
-	newInfo, err := parseLockContents(b)
-	if err != nil {
-		t.Fatalf("parse new lock contents: %v", err)
-	}
-	if newInfo.PID != os.Getpid() {
-		t.Fatalf("lock PID = %d, want current process PID %d", newInfo.PID, os.Getpid())
+// leftoverLocks are files a daemon could leave behind without holding the lock.
+// The first names a live process, as when a PID is reused after a crash.
+func leftoverLocks() map[string]string {
+	return map[string]string{
+		"live pid":  fmt.Sprintf("pid=%d\nstarted=%s\n", os.Getppid(), time.Now().Format(time.RFC3339)),
+		"empty":     "",
+		"malformed": "not a valid lock file",
 	}
 }
 
-func TestAcquireLock_MalformedLockFailsClosed(t *testing.T) {
-	root := t.TempDir()
-	lockPath := filepath.Join(root, "mintmedia.lock")
+func TestLeftoverLockIsNotHeld(t *testing.T) {
+	for name, contents := range leftoverLocks() {
+		t.Run(name, func(t *testing.T) {
+			lockPath := filepath.Join(t.TempDir(), "mintmedia.lock")
+			if err := os.WriteFile(lockPath, []byte(contents), 0o644); err != nil {
+				t.Fatalf("write leftover lock: %v", err)
+			}
 
-	if err := os.WriteFile(lockPath, []byte("not a valid lock file"), 0o644); err != nil {
-		t.Fatalf("write malformed lock: %v", err)
+			info, running, err := CheckLock(lockPath)
+			if err != nil || running || info != (LockInfo{}) {
+				t.Fatalf("CheckLock = %+v, %v, %v, want not running", info, running, err)
+			}
+
+			release, err := AcquireLock(lockPath)
+			if err != nil {
+				t.Fatalf("AcquireLock over leftover lock: %v", err)
+			}
+			defer func() { _ = release() }()
+
+			info, running, err = CheckLock(lockPath)
+			if err != nil || !running || info.PID != os.Getpid() || info.Started.IsZero() {
+				t.Fatalf("CheckLock = %+v, %v, %v, want running as pid %d", info, running, err, os.Getpid())
+			}
+		})
+	}
+}
+
+func TestAcquireLock_WaitsOutStatusCheck(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "mintmedia.lock")
+	f, err := os.Create(lockPath)
+	if err != nil {
+		t.Fatalf("create lock file: %v", err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_SH); err != nil {
+		t.Fatalf("take shared lock: %v", err)
+	}
+	timer := time.AfterFunc(60*time.Millisecond, func() { _ = f.Close() })
+	defer timer.Stop()
+
+	release, err := AcquireLock(lockPath)
+	if err != nil {
+		t.Fatalf("AcquireLock during a status check: %v", err)
+	}
+	_ = release()
+}
+
+func TestWaitUntilReleased(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "mintmedia.lock")
+	release, err := AcquireLock(lockPath)
+	if err != nil {
+		t.Fatalf("AcquireLock error: %v", err)
+	}
+	defer func() { _ = release() }()
+	wait := func(pid int) error {
+		ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		return WaitUntilReleased(ctx, lockPath, LockInfo{PID: pid}, 5*time.Millisecond)
 	}
 
-	_, err := AcquireLock(lockPath)
-	if err == nil {
-		t.Fatalf("expected error for malformed lock, got nil")
+	if err := wait(os.Getpid()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("wait on a held lock = %v, want deadline exceeded", err)
 	}
-	if !errors.Is(err, ErrAlreadyRunning) {
-		t.Fatalf("expected fail-closed ErrAlreadyRunning, got: %v", err)
+	// Another daemon has taken over, so the one being waited on is gone.
+	if err := wait(os.Getppid()); err != nil {
+		t.Fatalf("wait after a takeover = %v, want nil", err)
 	}
-	if _, statErr := os.Stat(lockPath); statErr != nil {
-		t.Fatalf("expected malformed lock file to be left in place: %v", statErr)
+	if err := release(); err != nil {
+		t.Fatalf("release error: %v", err)
+	}
+	if err := wait(os.Getpid()); err != nil {
+		t.Fatalf("wait on a released lock = %v, want nil", err)
 	}
 }
 
@@ -125,38 +149,18 @@ func TestCheckLock_AbsentLockIsNotRunning(t *testing.T) {
 	}
 }
 
-func TestCheckLock_StaleLockIsNotRunning(t *testing.T) {
-	root := t.TempDir()
-	lockPath := filepath.Join(root, "mintmedia.lock")
-
-	pid := deadPID(t)
-	contents := fmt.Sprintf("pid=%d\n", pid)
-	if err := os.WriteFile(lockPath, []byte(contents), 0o644); err != nil {
-		t.Fatalf("write stale lock: %v", err)
-	}
-
-	info, running, err := CheckLock(lockPath)
+func TestCheckLock_HeldButMalformedReturnsError(t *testing.T) {
+	lockPath := filepath.Join(t.TempDir(), "mintmedia.lock")
+	release, err := AcquireLock(lockPath)
 	if err != nil {
-		t.Fatalf("CheckLock error: %v", err)
+		t.Fatalf("AcquireLock error: %v", err)
 	}
-	if running {
-		t.Fatalf("running = true, want false for stale lock")
-	}
-	if info.PID != pid {
-		t.Fatalf("info.PID = %d, want %d", info.PID, pid)
-	}
-}
-
-func TestCheckLock_MalformedLockReturnsError(t *testing.T) {
-	root := t.TempDir()
-	lockPath := filepath.Join(root, "mintmedia.lock")
-
+	defer func() { _ = release() }()
 	if err := os.WriteFile(lockPath, []byte("garbage"), 0o644); err != nil {
-		t.Fatalf("write malformed lock: %v", err)
+		t.Fatalf("overwrite lock: %v", err)
 	}
 
-	_, _, err := CheckLock(lockPath)
-	if err == nil {
-		t.Fatalf("expected error for malformed lock, got nil")
+	if _, _, err := CheckLock(lockPath); err == nil {
+		t.Fatalf("expected error for a held lock with no PID, got nil")
 	}
 }

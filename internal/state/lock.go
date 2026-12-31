@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -28,40 +29,37 @@ type LockInfo struct {
 	Started time.Time // zero value if not present in the lock file
 }
 
-// CheckLock reports whether the lock at lockPath is held by a live process.
-// Returns the lock contents and true when the daemon is running.
-// Returns (LockInfo{}, false, nil) for a stale or absent lock.
-// Returns an error if the lock file exists but cannot be parsed.
+// CheckLock reports whether a live process holds the lock at lockPath, and the
+// lock's contents if so. An absent file, or one left behind by a process that
+// has exited, is not held, whatever it contains.
+// Returns an error if the lock can't be tested, or is held but can't be parsed.
 func CheckLock(lockPath string) (LockInfo, bool, error) {
-	info, exists, err := readLockFile(lockPath)
-	if err != nil {
-		return LockInfo{}, false, err
-	}
-	if !exists {
-		return LockInfo{}, false, nil
-	}
-	return info, isProcessAlive(info.PID), nil
-}
-
-// readLockFile reads and parses the lock file at lockPath. It is the single
-// mechanism shared by CheckLock (fail-open: an absent/unreadable lock means
-// "not running") and AcquireLock (fail-closed: an absent/unreadable lock
-// mid-race is treated as "can't be confident, refuse to start") -- each
-// caller applies its own policy on top of exists/err rather than sharing one.
-//
-// exists reports whether the lock file exists. When exists is false, err is
-// always nil (a missing lock file is not an error). When exists is true, err
-// is non-nil if the file could not be read or parsed.
-func readLockFile(lockPath string) (info LockInfo, exists bool, err error) {
-	b, err := os.ReadFile(lockPath) //nolint:gosec // lockPath is always built internally from resolved config, never external input
+	f, err := os.Open(lockPath) //nolint:gosec // lockPath is always built internally from resolved config, never external input
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return LockInfo{}, false, nil
 		}
-		return LockInfo{}, true, fmt.Errorf("read lock file: %w", err)
+		return LockInfo{}, false, fmt.Errorf("open lock file: %w", err)
 	}
-	info, err = parseLockContents(b)
-	return info, true, err
+	defer func() { _ = f.Close() }() // also drops the shared lock
+
+	err = tryFlock(f, syscall.LOCK_SH)
+	if err == nil {
+		return LockInfo{}, false, nil
+	}
+	if !errors.Is(err, syscall.EWOULDBLOCK) {
+		return LockInfo{}, false, err
+	}
+
+	b, err := io.ReadAll(f)
+	if err != nil {
+		return LockInfo{}, false, fmt.Errorf("read lock file: %w", err)
+	}
+	info, err := parseLockContents(b)
+	if err != nil {
+		return LockInfo{}, false, err
+	}
+	return info, true, nil
 }
 
 // parseLockContents parses the key=value contents of a lock file.
@@ -91,17 +89,14 @@ func parseLockContents(b []byte) (LockInfo, error) {
 	return info, nil
 }
 
-// WaitUntilReleased polls lockPath until it disappears or ctx is cancelled.
-// It checks immediately before starting the ticker so a fast exit is detected
-// without waiting a full poll cycle. If the lock file persists but the process
-// in info is no longer alive (e.g. SIGKILL or crash before cleanup), it returns
-// nil immediately rather than waiting out the full timeout.
+// WaitUntilReleased polls lockPath until the process in info no longer holds it
+// or ctx is cancelled. It checks immediately before starting the ticker so a
+// fast exit is detected without waiting a full poll cycle. A lock held by a
+// different process counts as released: the one in info is gone.
 func WaitUntilReleased(ctx context.Context, lockPath string, info LockInfo, pollInterval time.Duration) error {
 	released := func() bool {
-		if _, err := os.Stat(lockPath); errors.Is(err, os.ErrNotExist) {
-			return true
-		}
-		return !isProcessAlive(info.PID)
+		now, held, err := CheckLock(lockPath)
+		return err == nil && (!held || now.PID != info.PID)
 	}
 	if released() {
 		return nil
@@ -120,15 +115,23 @@ func WaitUntilReleased(ctx context.Context, lockPath string, info LockInfo, poll
 	}
 }
 
-// AcquireLock attempts to acquire an exclusive lock by creating lockPath atomically.
-// lockPath should be a file path (e.g. <state_dir>/mintmedia.lock).
+// CheckLock holds a shared lock for an instant, which is enough to refuse an
+// exclusive one, so AcquireLock tries more than once.
+const (
+	acquireAttempts = 10
+	acquireInterval = 50 * time.Millisecond
+)
+
+// AcquireLock takes an exclusive lock on the file at lockPath (e.g.
+// <state_dir>/mintmedia.lock), creating it if needed, and writes this process's
+// PID and start time into it. It returns ErrAlreadyRunning (wrapped) if another
+// process holds the lock.
 //
-// Behavior:
-// - Creates lock file with O_CREATE|O_EXCL (atomic).
-// - Writes PID + timestamp into the file.
-// - If the lock exists, attempts to determine whether it is stale:
-//   - If the PID in the lock is alive, returns ErrAlreadyRunning (wrapped).
-//   - If PID is missing/not alive, deletes the stale lock and retries once.
+// The lock is an flock, so the kernel drops it however the process exits. The
+// contents only describe the holder and never decide whether the lock is held.
+//
+// The file is left in place on release. Removing it would let one process lock
+// the removed file while another creates and locks a new one.
 func AcquireLock(lockPath string) (ReleaseFunc, error) {
 	lockPath = strings.TrimSpace(lockPath)
 	if lockPath == "" {
@@ -140,102 +143,57 @@ func AcquireLock(lockPath string) (ReleaseFunc, error) {
 		return nil, fmt.Errorf("create lock dir: %w", err)
 	}
 
-	// First attempt
-	release, err := tryCreateLock(lockPath)
-	if err == nil {
-		return release, nil
-	}
-	if !errors.Is(err, os.ErrExist) {
-		return nil, err
+	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o644) //nolint:gosec // lock file (PID, timestamp) isn't credential-sensitive
+	if err != nil {
+		return nil, fmt.Errorf("open lock file: %w", err)
 	}
 
-	// Lock file exists: check staleness.
-	pid, alive, staleErr := checkStaleness(lockPath)
-	if staleErr != nil {
-		// If we can't confidently read the lock, fail closed.
-		return nil, fmt.Errorf("%w: lock=%s", ErrAlreadyRunning, lockPath)
+	err = tryFlock(f, syscall.LOCK_EX)
+	for i := 1; i < acquireAttempts && errors.Is(err, syscall.EWOULDBLOCK); i++ {
+		time.Sleep(acquireInterval)
+		err = tryFlock(f, syscall.LOCK_EX)
 	}
-	if alive {
-		return nil, fmt.Errorf("%w: pid=%d lock=%s", ErrAlreadyRunning, pid, lockPath)
-	}
-
-	// Stale lock: remove and retry once.
-	_ = os.Remove(lockPath)
-
-	release, err = tryCreateLock(lockPath)
-	if err == nil {
-		return release, nil
-	}
-	if errors.Is(err, os.ErrExist) {
-		// Race: someone else acquired it after we removed/while retrying.
-		pid, alive, staleErr := checkStaleness(lockPath)
-		if staleErr == nil && alive {
-			return nil, fmt.Errorf("%w: pid=%d lock=%s", ErrAlreadyRunning, pid, lockPath)
+	if err != nil {
+		_ = f.Close()
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, err
+		}
+		if info, held, checkErr := CheckLock(lockPath); checkErr == nil && held {
+			return nil, fmt.Errorf("%w: pid=%d lock=%s", ErrAlreadyRunning, info.PID, lockPath)
 		}
 		return nil, fmt.Errorf("%w: lock=%s", ErrAlreadyRunning, lockPath)
 	}
-	return nil, err
-}
 
-// checkStaleness reads the lock at lockPath and reports whether its PID is
-// alive. Fail-closed policy on top of readLockFile: a vanished or unreadable
-// lock file returns a non-nil err (see readLockFile's doc comment for why
-// this differs from CheckLock's fail-open behavior).
-func checkStaleness(lockPath string) (pid int, alive bool, err error) {
-	info, exists, err := readLockFile(lockPath)
-	if err != nil {
-		return 0, false, err
+	// A previous holder's PID must not be taken for this process's.
+	if err := f.Truncate(0); err != nil {
+		_ = f.Close()
+		return nil, fmt.Errorf("clear lock file: %w", err)
 	}
-	if !exists {
-		return 0, false, fmt.Errorf("lock file vanished mid-check")
-	}
-	return info.PID, isProcessAlive(info.PID), nil
-}
+	// Best-effort: the lock is held either way.
+	_, _ = fmt.Fprintf(f, "pid=%d\nstarted=%s\n", os.Getpid(), time.Now().Format(time.RFC3339))
 
-func tryCreateLock(lockPath string) (ReleaseFunc, error) {
-	f, err := os.OpenFile(lockPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644) //nolint:gosec // lock file (PID, timestamp) isn't credential-sensitive
-	if err != nil {
-		return nil, fmt.Errorf("create lock file: %w", err)
-	}
-
-	pid := os.Getpid()
-	now := time.Now().Format(time.RFC3339)
-
-	// Best-effort write; if it fails, still keep the lock (file exists).
-	_, _ = fmt.Fprintf(f, "pid=%d\nstarted=%s\n", pid, now)
-	_ = f.Close()
-
-	// Release deletes the lockfile. Best-effort; safe to call multiple times.
+	// Closing the file drops the lock. Best-effort; safe to call multiple times.
+	// The closure also keeps f reachable: a collected file would be closed.
 	released := false
 	return func() error {
 		if released {
 			return nil
 		}
 		released = true
-		if err := os.Remove(lockPath); err != nil && !errors.Is(err, os.ErrNotExist) {
-			return err
-		}
-		return nil
+		return f.Close()
 	}, nil
 }
 
-// isProcessAlive returns true if a process with pid appears to be running.
-// On Unix, sending signal 0 checks existence/permission without killing.
-func isProcessAlive(pid int) bool {
-	if pid <= 0 {
-		return false
+// tryFlock takes a shared or exclusive flock on f without waiting. The error
+// wraps EWOULDBLOCK if a conflicting lock is held.
+func tryFlock(f *os.File, how int) error {
+	for {
+		err := syscall.Flock(int(f.Fd()), how|syscall.LOCK_NB)
+		if err == nil {
+			return nil
+		}
+		if !errors.Is(err, syscall.EINTR) {
+			return fmt.Errorf("lock %s: %w", f.Name(), err)
+		}
 	}
-	p, err := os.FindProcess(pid)
-	if err != nil {
-		return false
-	}
-	err = p.Signal(syscall.Signal(0))
-	if err == nil {
-		return true
-	}
-	// If we lack permission to signal, the process still exists.
-	if errors.Is(err, syscall.EPERM) {
-		return true
-	}
-	return false
 }
