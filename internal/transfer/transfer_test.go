@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -434,6 +436,261 @@ func TestCopyThenReplace_CleanupError(t *testing.T) {
 	if perm := st.Mode().Perm(); perm != LibraryFileMode {
 		t.Fatalf("destination mode = %o, want %o -- a CleanupError still finalizes dst, so it must carry the library mode",
 			perm, LibraryFileMode)
+	}
+}
+
+func TestCopyThenReplace_DestinationCreatedDuringCopy(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	src := filepath.Join(root, "src.mkv")
+	dst := filepath.Join(root, "dst.mkv")
+	writeFile(t, src, "ours")
+
+	xfer := NewRenameOrCopy(Options{})
+	xfer.copyFn = func(w io.Writer, r io.Reader) (int64, error) {
+		n, err := io.Copy(w, r)
+		writeFile(t, dst, "theirs")
+		return n, err
+	}
+
+	err := xfer.copyThenReplace(context.Background(), src, dst)
+	if !IsDestinationExists(err) {
+		t.Fatalf("copyThenReplace error = %v, want ErrDestinationExists", err)
+	}
+	for path, want := range map[string]string{dst: "theirs", src: "ours"} {
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		if string(got) != want {
+			t.Fatalf("%s holds %q, want %q", filepath.Base(path), got, want)
+		}
+	}
+	if leftovers, _ := filepath.Glob(dst + ".partial.*"); len(leftovers) != 0 {
+		t.Fatalf("temp files left behind: %v", leftovers)
+	}
+}
+
+func TestRenameNoReplace_RefusesExistingDestination(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	src := filepath.Join(root, "src.mkv")
+	dst := filepath.Join(root, "dst.mkv")
+	writeFile(t, src, "ours")
+	writeFile(t, dst, "theirs")
+
+	// The native call itself, past the early existence checks.
+	if err := renameNoReplace(src, dst); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("renameNoReplace error = %v, want fs.ErrExist", err)
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "theirs" {
+		t.Fatalf("dst = %q, %v, want it untouched", got, err)
+	}
+}
+
+func TestPublishNoReplace_Fallback(t *testing.T) {
+	t.Parallel()
+
+	for _, unsupported := range []error{syscall.ENOTSUP, syscall.ENOSYS, syscall.EINVAL} {
+		t.Run(unsupported.Error(), func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			src := filepath.Join(root, "src.mkv")
+			dst := filepath.Join(root, "dst.mkv")
+			writeFile(t, src, "ours")
+			native := func(string, string) error { return unsupported }
+
+			if err := publishNoReplace(src, dst, native); err != nil {
+				t.Fatalf("publishNoReplace error: %v", err)
+			}
+			if got, err := os.ReadFile(dst); err != nil || string(got) != "ours" {
+				t.Fatalf("dst = %q, %v, want the moved file", got, err)
+			}
+
+			writeFile(t, src, "second")
+			if err := publishNoReplace(src, dst, native); !IsDestinationExists(err) {
+				t.Fatalf("publishNoReplace error = %v, want ErrDestinationExists", err)
+			}
+			if got, err := os.ReadFile(dst); err != nil || string(got) != "ours" {
+				t.Fatalf("dst = %q, %v, want it untouched", got, err)
+			}
+		})
+	}
+}
+
+func TestPublishNoReplace_OtherErrorsKeepErrno(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	src := filepath.Join(root, "src.mkv")
+	writeFile(t, src, "ours")
+
+	err := publishNoReplace(src, filepath.Join(root, "dst.mkv"), func(string, string) error { return syscall.EACCES })
+	if !IsDestinationUnavailable(err) {
+		t.Fatalf("publishNoReplace error = %v, want a destination-unavailable error", err)
+	}
+	if _, statErr := os.Stat(src); statErr != nil {
+		t.Fatalf("source missing after a failed publish: %v", statErr)
+	}
+}
+
+func TestCopyThenReplace_SourceChangedDuringCopy(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	src := filepath.Join(root, "src.mkv")
+	dst := filepath.Join(root, "dst.mkv")
+	writeFile(t, src, "first half")
+
+	xfer := NewRenameOrCopy(Options{})
+	xfer.copyFn = func(w io.Writer, r io.Reader) (int64, error) {
+		n, err := io.Copy(w, r)
+		writeFile(t, src, "first half, second half")
+		return n, err
+	}
+
+	err := xfer.copyThenReplace(context.Background(), src, dst)
+	if !errors.Is(err, ErrSourceChanged) {
+		t.Fatalf("copyThenReplace error = %v, want ErrSourceChanged", err)
+	}
+	if got, err := os.ReadFile(src); err != nil || string(got) != "first half, second half" {
+		t.Fatalf("src = %q, %v, want it intact", got, err)
+	}
+	if left, _ := filepath.Glob(dst + "*"); len(left) != 0 {
+		t.Fatalf("destination files left behind: %v", left)
+	}
+}
+
+func TestCopyThenReplace_UnreadableSourceIsNotDestinationUnavailable(t *testing.T) {
+	t.Parallel()
+	if os.Geteuid() == 0 {
+		t.Skip("root can read any file")
+	}
+	root := t.TempDir()
+	src := filepath.Join(root, "src.mkv")
+	writeFile(t, src, "x")
+	if err := os.Chmod(src, 0); err != nil {
+		t.Fatalf("chmod src: %v", err)
+	}
+
+	err := NewRenameOrCopy(Options{}).copyThenReplace(context.Background(), src, filepath.Join(root, "dst.mkv"))
+	if !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("copyThenReplace error = %v, want a permission error", err)
+	}
+	if IsDestinationUnavailable(err) {
+		t.Fatalf("IsDestinationUnavailable(%v) = true for a source error", err)
+	}
+}
+
+type failingReader struct{ err error }
+
+func (r failingReader) Read([]byte) (int, error) { return 0, r.err }
+
+func TestCountReader_MarksSourceErrors(t *testing.T) {
+	t.Parallel()
+
+	var copied int64
+	read := func(ctx context.Context, err error) error {
+		_, got := (&countReader{r: failingReader{err}, ctx: ctx, copied: &copied}).Read(make([]byte, 1))
+		return got
+	}
+
+	err := read(context.Background(), syscall.EIO)
+	if !errors.Is(err, syscall.EIO) || IsDestinationUnavailable(err) {
+		t.Fatalf("read error = %v, want EIO not blamed on the destination", err)
+	}
+	// io.Copy compares against io.EOF directly, so it must stay unwrapped.
+	if err := read(context.Background(), io.EOF); err != io.EOF { //nolint:errorlint // identity is the point
+		t.Fatalf("read error = %v, want bare io.EOF", err)
+	}
+}
+
+func TestCopyThenReplace_WriteErrorIsDestinationUnavailable(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	src := filepath.Join(root, "src.mkv")
+	writeFile(t, src, "x")
+
+	xfer := NewRenameOrCopy(Options{})
+	xfer.copyFn = func(io.Writer, io.Reader) (int64, error) {
+		return 0, &os.PathError{Op: "write", Path: "dst", Err: syscall.EIO}
+	}
+	err := xfer.copyThenReplace(context.Background(), src, filepath.Join(root, "dst.mkv"))
+	if !IsDestinationUnavailable(err) {
+		t.Fatalf("IsDestinationUnavailable(%v) = false for a write error", err)
+	}
+	if _, err := os.Stat(src); err != nil {
+		t.Fatalf("source missing after a failed copy: %v", err)
+	}
+}
+
+func TestIsDestinationUnavailable(t *testing.T) {
+	t.Parallel()
+
+	for errno, want := range map[syscall.Errno]bool{
+		syscall.ENOSPC:       true,
+		syscall.EDQUOT:       true,
+		syscall.EACCES:       true,
+		syscall.EPERM:        true,
+		syscall.EROFS:        true,
+		syscall.ESTALE:       true,
+		syscall.ENOTCONN:     true,
+		syscall.ENODEV:       true,
+		syscall.ENXIO:        true,
+		syscall.ETIMEDOUT:    true,
+		syscall.EHOSTDOWN:    true,
+		syscall.EHOSTUNREACH: true,
+		syscall.ENETDOWN:     true,
+		syscall.ENETUNREACH:  true,
+		syscall.EIO:          true,
+		syscall.ENOENT:       false,
+		syscall.EEXIST:       false,
+	} {
+		err := fmt.Errorf("move: %w", &os.PathError{Op: "open", Path: "dst", Err: errno})
+		if got := IsDestinationUnavailable(err); got != want {
+			t.Errorf("IsDestinationUnavailable(%v) = %v, want %v", errno, got, want)
+		}
+	}
+}
+
+func TestMove_ChmodFailure(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		mode     os.FileMode
+		wantWarn bool
+	}{
+		{name: "left unreadable to others", mode: 0o600, wantWarn: true},
+		{name: "left unreadable outside the group", mode: 0o640, wantWarn: true},
+		{name: "already readable", mode: 0o664, wantWarn: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			src := filepath.Join(root, "src.mkv")
+			dst := filepath.Join(root, "dst.mkv")
+			writeFile(t, src, "x")
+			if err := os.Chmod(src, tc.mode); err != nil {
+				t.Fatalf("chmod src: %v", err)
+			}
+			xfer := NewRenameOrCopy(Options{})
+			xfer.chmodFn = func(string, os.FileMode) error { return syscall.EPERM }
+
+			err := xfer.Move(context.Background(), src, dst)
+
+			var me *ModeError
+			if got := errors.As(err, &me); got != tc.wantWarn {
+				t.Fatalf("Move error = %v, want ModeError = %v", err, tc.wantWarn)
+			}
+			if tc.wantWarn && (me.Mode != tc.mode || me.Dst != dst) {
+				t.Fatalf("ModeError = %+v", me)
+			}
+			if !tc.wantWarn && err != nil {
+				t.Fatalf("Move error = %v, want nil", err)
+			}
+			if _, err := os.Stat(dst); err != nil {
+				t.Fatalf("destination missing: %v", err)
+			}
+		})
 	}
 }
 

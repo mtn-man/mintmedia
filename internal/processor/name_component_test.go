@@ -2,8 +2,10 @@ package processor
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseSeasonComponent(t *testing.T) {
@@ -734,5 +736,19 @@ func TestParseMovieOnce_StripsOnlyMediaExtensions(t *testing.T) {
 				t.Fatalf("parseMovieOnce(%q) = %q, %v; want %q, true", tc.raw, title, ok, tc.want)
 			}
 		})
+	}
+}
+
+func TestFindYearIgnoresFutureYears(t *testing.T) {
+	next := strconv.Itoa(time.Now().Year() + 1)
+	cases := []struct{ raw, want string }{
+		{raw: "Blade Runner 2099", want: ""},
+		{raw: "Blade Runner 2099 2026", want: "2026"},
+		{raw: "Show " + next, want: next},
+	}
+	for _, c := range cases {
+		if got := findYear(c.raw); got != c.want {
+			t.Errorf("findYear(%q) = %q, want %q", c.raw, got, c.want)
+		}
 	}
 }

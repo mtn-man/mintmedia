@@ -32,10 +32,12 @@ func applyWithEmitter(ctx context.Context, p *processorImpl, plans []Plan, emit 
 
 	assocFailedByInput := make(map[string]bool)
 	duplicateSkippedByInput := make(map[string]bool)
+	unfinishedByInput := make(map[string]bool)
+	waitingByInput := make(map[string][]string)
 
 	results := make([]Result, 0, len(plans))
 	for _, pl := range plans {
-		res, err := applyOne(ctx, p, pl, assocFailedByInput, duplicateSkippedByInput)
+		res, err := applyOne(ctx, p, pl, assocFailedByInput, duplicateSkippedByInput, unfinishedByInput, waitingByInput)
 		results = append(results, res)
 		if emit != nil {
 			emit(res)
@@ -70,20 +72,24 @@ func applyWithEmitter(ctx context.Context, p *processorImpl, plans []Plan, emit 
 // history event for formats the tagger never touches, without needing a
 // second sentinel-error return path.
 //
+// changed reports that pl.MainSourcePath no longer matched before once ffmpeg
+// finished, whether or not it succeeded: something is still writing it, so
+// neither the remux nor the original should be moved.
+//
 // Returns the path the caller should move (pl.MainSourcePath unchanged, or a
 // retitled temp file) and a cleanup func the caller must defer unconditionally
 // -- a no-op if tagging never ran, and a no-op once the returned path has been
 // consumed by a successful move (Move renames or copies+removes its source on
 // success).
-func tagForMove(ctx context.Context, p *processorImpl, pl Plan) (mainSource string, cleanup func()) {
+func tagForMove(ctx context.Context, p *processorImpl, pl Plan, before paths.FileStamp) (mainSource string, cleanup func(), changed bool) {
 	mainSource = pl.MainSourcePath
 	cleanup = func() {}
 
 	if p.metaTagger == nil || !metadata.SupportsExtension(pl.MainExt) {
-		return mainSource, cleanup
+		return mainSource, cleanup, false
 	}
 	if _, statErr := os.Stat(pl.DestMainPath); statErr == nil {
-		return mainSource, cleanup
+		return mainSource, cleanup, false
 	}
 
 	// The embedded container "title" tag uses the resolution-free radix, so an
@@ -105,22 +111,28 @@ func tagForMove(ctx context.Context, p *processorImpl, pl Plan) (mainSource stri
 		fmt.Sprintf("TAGGING  metadata title for %s (might take a moment)...", filepath.Base(pl.MainSourcePath)),
 		logging.Fields{"path": pl.MainSourcePath, "title": titleTag})
 	tmp, err := p.metaTagger.WriteTitleToFile(ctx, pl.MainSourcePath, titleTag)
+	if !before.Unchanged(pl.MainSourcePath) {
+		if err == nil {
+			_ = os.Remove(tmp)
+		}
+		return mainSource, cleanup, true
+	}
 	if err != nil {
 		logConsoleWarn(p, logging.EventProcessorMetadataTitleWriteFailed,
 			fmt.Sprintf("WARNING  metadata title tag not updated for %s", filepath.Base(pl.MainSourcePath)),
 			err, logging.Fields{"path": pl.MainSourcePath, "title": titleTag})
 		logHistoryWarn(p, logging.EventProcessorMetadataTitleWriteFailed, err,
 			logging.Fields{"path": pl.MainSourcePath, "title": titleTag})
-		return mainSource, cleanup
+		return mainSource, cleanup, false
 	}
 
 	logHistoryInfo(p, logging.EventProcessorMetadataTitleWriteApplied, logging.Fields{
 		"path": pl.MainSourcePath, "title": titleTag,
 	})
-	return tmp, func() { _ = os.Remove(tmp) }
+	return tmp, func() { _ = os.Remove(tmp) }, false
 }
 
-func applyOne(ctx context.Context, p *processorImpl, pl Plan, assocFailedByInput, duplicateSkippedByInput map[string]bool) (Result, error) {
+func applyOne(ctx context.Context, p *processorImpl, pl Plan, assocFailedByInput, duplicateSkippedByInput, unfinishedByInput map[string]bool, waitingByInput map[string][]string) (Result, error) {
 	if err := ctx.Err(); err != nil {
 		return Result{Plan: pl}, err
 	}
@@ -137,6 +149,14 @@ func applyOne(ctx context.Context, p *processorImpl, pl Plan, assocFailedByInput
 		return skipDuplicateResult(p, pl, duplicateSkippedByInput), nil
 	}
 
+	if waiting := unfinishedFiles(p, pl, waitingByInput); len(waiting) > 0 {
+		return unfinishedResult(p, pl, waiting, unfinishedByInput), nil
+	}
+
+	// Compared later to catch a writer that resumes. A stat failure is left for
+	// the move below to report.
+	before, _ := paths.StampFile(pl.MainSourcePath)
+
 	// Ensure destination directory exists
 	if err := paths.MkdirShared(pl.DestDir); err != nil {
 		if transfer.IsDestinationUnavailable(err) {
@@ -145,8 +165,11 @@ func applyOne(ctx context.Context, p *processorImpl, pl Plan, assocFailedByInput
 		return Result{Plan: pl}, fmt.Errorf("create destination dir %q: %w", pl.DestDir, err)
 	}
 
-	mainSource, cleanupTaggedTmp := tagForMove(ctx, p, pl)
+	mainSource, cleanupTaggedTmp, changed := tagForMove(ctx, p, pl, before)
 	defer cleanupTaggedTmp()
+	if changed {
+		return unfinishedResult(p, pl, []string{pl.MainSourcePath}, unfinishedByInput), nil
+	}
 
 	// Move main media first. When tagging succeeded, mainSource is a tagged
 	// temp file: a swallowed transfer.CleanupError (destination finalized,
@@ -154,7 +177,7 @@ func applyOne(ctx context.Context, p *processorImpl, pl Plan, assocFailedByInput
 	// .mmtag-tmp-* path, but the deferred cleanupTaggedTmp() below still
 	// clears it -- rare double-fault, not a leak.
 	if err := p.xfer.Move(ctx, mainSource, pl.DestMainPath); err != nil {
-		if !handleCleanupError(p, err, "main", mainSource, pl.DestMainPath) {
+		if !handlePostMoveError(p, err, "main", mainSource, pl.DestMainPath) {
 			if transfer.IsDestinationUnavailable(err) {
 				return Result{Plan: pl}, &DestinationUnavailableError{Category: pl.Category, Err: err}
 			}
@@ -167,6 +190,9 @@ func applyOne(ctx context.Context, p *processorImpl, pl Plan, assocFailedByInput
 				// the discarded taggedTmp remux ever saw a write).
 				return skipDuplicateResult(p, pl, duplicateSkippedByInput), nil
 			}
+			if errors.Is(err, transfer.ErrSourceChanged) {
+				return unfinishedResult(p, pl, []string{pl.MainSourcePath}, unfinishedByInput), nil
+			}
 			return Result{Plan: pl}, fmt.Errorf("move main media: %w", err)
 		}
 	}
@@ -177,7 +203,16 @@ func applyOne(ctx context.Context, p *processorImpl, pl Plan, assocFailedByInput
 		// failure is post-finalize cleanup, the same class as
 		// transfer.CleanupError, so it warns and carries on rather than
 		// failing an already-applied move.
-		if err := os.Remove(pl.MainSourcePath); err != nil {
+		// Moving the remux can itself be a long copy, so look again before
+		// removing the only other copy of anything written since.
+		if !before.Unchanged(pl.MainSourcePath) {
+			if pl.InputPath != "" {
+				unfinishedByInput[pl.InputPath] = true
+			}
+			logWarn(p, logging.EventProcessorCleanupSourceFailed,
+				fmt.Sprintf("WARNING  main source kept: %s changed while it was being sorted; check %s", pl.MainSourcePath, pl.DestMainPath),
+				nil, logging.Fields{"cleanup_kind": "main", "src": pl.MainSourcePath, "dst": pl.DestMainPath})
+		} else if err := os.Remove(pl.MainSourcePath); err != nil {
 			logWarn(p, logging.EventProcessorCleanupSourceFailed,
 				fmt.Sprintf("WARNING  main source not removed: %s -- %v", pl.MainSourcePath, err),
 				err, logging.Fields{"cleanup_kind": "main", "src": pl.MainSourcePath, "dst": pl.DestMainPath})
@@ -224,7 +259,7 @@ func applyOne(ctx context.Context, p *processorImpl, pl Plan, assocFailedByInput
 			return appliedResult(pl), fmt.Errorf("create associated dest dir %q: %w", filepath.Dir(mv.Dest), err)
 		}
 		if err := p.xfer.Move(ctx, mv.Source, mv.Dest); err != nil {
-			if handleCleanupError(p, err, "associated", mv.Source, mv.Dest) {
+			if handlePostMoveError(p, err, "associated", mv.Source, mv.Dest) {
 				logHistoryInfo(p, logging.EventProcessorMoveAssociatedApplied, logging.Fields{
 					"src":      mv.Source,
 					"dst":      mv.Dest,
@@ -283,6 +318,38 @@ func applyOne(ctx context.Context, p *processorImpl, pl Plan, assocFailedByInput
 			})
 			return appliedResult(pl), nil
 		}
+		if pl.InputPath != "" && unfinishedByInput[pl.InputPath] {
+			logWarn(p, logging.EventProcessorCleanupSkippedIncomplete, fmt.Sprintf("WARNING  source folder cleanup skipped for %s (unfinished file left in place)", pl.InputPath), nil, logging.Fields{
+				"input_path": pl.InputPath,
+			})
+			return appliedResult(pl), nil
+		}
+		// Unfinished files carry no media extension, so they are never part of
+		// the batch: only the folder itself shows they are there.
+		blockers, err := findCleanupBlockers(ctx, pl.InputPath)
+		if err != nil {
+			logWarn(p, logging.EventProcessorCleanupSkippedFailed, fmt.Sprintf("WARNING  source folder cleanup skipped for %s: %v", pl.InputPath, err), err, logging.Fields{
+				"input_path": pl.InputPath,
+			})
+			return appliedResult(pl), nil
+		}
+		if blockers.incomplete != "" {
+			logWarn(p, logging.EventProcessorCleanupSkippedIncomplete, fmt.Sprintf("WARNING  source folder cleanup skipped for %s (unfinished download: %s)", pl.InputPath, filepath.Base(blockers.incomplete)), nil, logging.Fields{
+				"input_path":      pl.InputPath,
+				"incomplete_path": blockers.incomplete,
+			})
+			return appliedResult(pl), nil
+		}
+		if blockers.tooDeep != "" {
+			logWarn(p, logging.EventProcessorCleanupSkippedMaxDepth, fmt.Sprintf("WARNING  source folder needs review: %s (folders nested more than %d deep were not scanned)", pl.InputPath, paths.MaxDepth), nil, logging.Fields{
+				"input_path": pl.InputPath,
+				"deep_path":  blockers.tooDeep,
+				"depth":      paths.MaxDepth,
+			})
+			res := appliedResult(pl)
+			res.FolderNeedsReview = true
+			return res, nil
+		}
 		if err := cleanupSourceDirIfSafe(p, pl.InputPath); err != nil {
 			logWarn(p, logging.EventProcessorCleanupSkippedFailed, fmt.Sprintf("WARNING  source folder cleanup skipped for %s: %v", pl.InputPath, err), err, logging.Fields{
 				"input_path": pl.InputPath,
@@ -340,16 +407,17 @@ func skipDuplicateResult(p *processorImpl, pl Plan, duplicateSkippedByInput map[
 	return Result{Plan: pl, Applied: false, Handled: true, Reason: reason, NeedsReview: isReview}
 }
 
-func handleCleanupError(p *processorImpl, err error, kind, src, dst string) bool {
+// handlePostMoveError warns about a problem that arose after dst was finalized
+// (a source left behind, or permissions not set) and reports whether err was
+// only that. The move itself succeeded, so the caller carries on.
+func handlePostMoveError(p *processorImpl, err error, kind, src, dst string) bool {
 	var ce *transfer.CleanupError
-	if !errors.As(err, &ce) {
-		return false
-	}
+	var me *transfer.ModeError
+	isCleanup := errors.As(err, &ce)
+	isMode := errors.As(err, &me)
 
-	logSrc := src
-	logDst := dst
-	logErr := err
-	if ce != nil {
+	if isCleanup {
+		logSrc, logDst, logErr := src, dst, err
 		if ce.Src != "" {
 			logSrc = ce.Src
 		}
@@ -359,18 +427,18 @@ func handleCleanupError(p *processorImpl, err error, kind, src, dst string) bool
 		if ce.Err != nil {
 			logErr = ce.Err
 		}
+		logWarn(p, logging.EventProcessorCleanupSourceFailed,
+			fmt.Sprintf("WARNING  %s source not removed: %s -- %v", kind, logSrc, logErr),
+			logErr,
+			logging.Fields{"cleanup_kind": kind, "src": logSrc, "dst": logDst})
 	}
 
-	logWarn(
-		p,
-		logging.EventProcessorCleanupSourceFailed,
-		fmt.Sprintf("WARNING  %s source not removed: %s -- %v", kind, logSrc, logErr),
-		logErr,
-		logging.Fields{
-			"cleanup_kind": kind,
-			"src":          logSrc,
-			"dst":          logDst,
-		},
-	)
-	return true
+	if isMode {
+		logWarn(p, logging.EventProcessorMovePermissionsFailed,
+			fmt.Sprintf("WARNING  permissions not set on %s (left at %04o); a media server may not be able to read it -- %v", dst, me.Mode, me.Err),
+			me.Err,
+			logging.Fields{"dst": dst, "mode": fmt.Sprintf("%04o", me.Mode)})
+	}
+
+	return isCleanup || isMode
 }

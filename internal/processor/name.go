@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"golang.org/x/text/cases"
 	"golang.org/x/text/language"
@@ -940,11 +941,16 @@ func trailingReleaseTagStart(blacklist []*regexp.Regexp, s string) int {
 // against the other, and the "title embeds a year" shape this was written for
 // is the more common one in practice.
 func findYear(raw string) string {
+	// A number later than next year can't be a release year, so it is title text
+	// ("Blade Runner 2099"). Next year is allowed for early-tagged releases.
+	latest := time.Now().Year() + 1
 	ms := reYear.FindAllStringSubmatch(raw, -1)
-	if len(ms) == 0 {
-		return ""
+	for _, m := range slices.Backward(ms) {
+		if atoiSafe(m[1]) <= latest {
+			return m[1]
+		}
 	}
-	return ms[len(ms)-1][1]
+	return ""
 }
 
 // canonicalResolutions lists the resolution buckets detectResolution emits, in

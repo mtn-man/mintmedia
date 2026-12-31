@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -16,16 +17,42 @@ import (
 	"github.com/mtn-man/mintmedia/internal/paths"
 )
 
-// IsDestinationUnavailable reports whether err indicates the destination
-// filesystem itself is the problem (out of space, over quota, or permission
-// denied) rather than an ordinary one-off move failure. Callers can use this
-// to distinguish a systemic destination outage -- worth pausing further
-// writes until it clears -- from a transient or item-specific error.
-func IsDestinationUnavailable(err error) bool {
-	return errors.Is(err, syscall.ENOSPC) ||
-		errors.Is(err, syscall.EDQUOT) ||
-		errors.Is(err, fs.ErrPermission)
+// destinationErrnos are the errors, besides permission denied, that mean a
+// filesystem is unusable for now rather than that one file is a problem.
+var destinationErrnos = []syscall.Errno{
+	syscall.ENOSPC, syscall.EDQUOT, // full
+	syscall.EROFS, // read-only
+	// Stale or disconnected mount.
+	syscall.ESTALE, syscall.ENOTCONN, syscall.ENODEV, syscall.ENXIO,
+	// File server unreachable.
+	syscall.ETIMEDOUT, syscall.EHOSTDOWN, syscall.EHOSTUNREACH, syscall.ENETDOWN, syscall.ENETUNREACH,
+	syscall.EIO, // a soft NFS mount can report a timeout this way
 }
+
+// IsDestinationUnavailable reports whether err indicates the destination
+// filesystem itself is the problem (full, read-only, disconnected, or
+// permission denied) rather than an ordinary one-off move failure. Callers can
+// use this to distinguish a systemic destination outage -- worth pausing
+// further writes until it clears -- from a transient or item-specific error.
+// An error known to come from the source is never a destination outage.
+func IsDestinationUnavailable(err error) bool {
+	var se *sourceError
+	if errors.As(err, &se) {
+		return false
+	}
+	return errors.Is(err, fs.ErrPermission) ||
+		slices.ContainsFunc(destinationErrnos, func(errno syscall.Errno) bool {
+			return errors.Is(err, errno)
+		})
+}
+
+// sourceError marks a failure to read the file being moved. The same errno can
+// come from either side of a move, so the side is recorded where it is known.
+type sourceError struct{ err error }
+
+func (e *sourceError) Error() string { return e.err.Error() }
+
+func (e *sourceError) Unwrap() error { return e.err }
 
 // LibraryFileMode is the mode every file mintmedia moves into the library ends
 // up with: group and other need read so a media server running as a different
@@ -36,6 +63,21 @@ func IsDestinationUnavailable(err error) bool {
 // temp, so without a single shared step the resulting permission would depend on
 // whether src and dst happen to share a filesystem.
 const LibraryFileMode = 0o644
+
+// ModeError indicates the destination is finalized but could not be given
+// LibraryFileMode, leaving it unreadable to group or others. Callers may treat
+// this as a warning and continue.
+type ModeError struct {
+	Dst  string
+	Mode os.FileMode // permissions dst was left with
+	Err  error
+}
+
+func (e *ModeError) Error() string {
+	return fmt.Sprintf("set permissions on %s (left at %04o): %v", e.Dst, e.Mode, e.Err)
+}
+
+func (e *ModeError) Unwrap() error { return e.Err }
 
 // ErrDestinationExists is wrapped into the error Move returns when it
 // refuses to overwrite an existing destination file.
@@ -48,6 +90,10 @@ var ErrDestinationExists = errors.New("destination already exists")
 func IsDestinationExists(err error) bool {
 	return errors.Is(err, ErrDestinationExists)
 }
+
+// ErrSourceChanged is returned by Move when the source was modified while it
+// was being copied, which means something is still writing it.
+var ErrSourceChanged = errors.New("source changed during copy")
 
 // Options configures transfer behavior.
 type Options struct {
@@ -90,6 +136,9 @@ type RenameOrCopy struct {
 	opts      Options
 	newTicker func(time.Duration) ticker
 	copyFn    func(io.Writer, io.Reader) (int64, error)
+
+	renameNoReplaceFn func(from, to string) error
+	chmodFn           func(string, os.FileMode) error
 }
 
 type ticker interface {
@@ -139,9 +188,44 @@ func (t *RenameOrCopy) copier() func(io.Writer, io.Reader) (int64, error) {
 	return io.Copy
 }
 
-// Move relocates src to dst, attempting os.Rename first and falling back to
-// copy+atomic finalize (with progress reporting) when rename isn't possible,
-// e.g. across filesystems/devices.
+// publish renames from to to, refusing to replace an existing file (see
+// publishNoReplace).
+func (t *RenameOrCopy) publish(from, to string) error {
+	native := t.renameNoReplaceFn
+	if native == nil {
+		native = renameNoReplace
+	}
+	return publishNoReplace(from, to, native)
+}
+
+// ensureLibraryMode gives dst LibraryFileMode. A failed chmod is reported only
+// if it matters: a file group and others can already read is left alone.
+func (t *RenameOrCopy) ensureLibraryMode(dst string) error {
+	chmod := t.chmodFn
+	if chmod == nil {
+		chmod = os.Chmod
+	}
+	chmodErr := chmod(dst, LibraryFileMode)
+	if chmodErr == nil {
+		return nil
+	}
+
+	const othersRead = 0o044
+	var mode os.FileMode
+	if st, err := os.Stat(dst); err == nil {
+		mode = st.Mode().Perm()
+	}
+	if mode&othersRead == othersRead {
+		return nil
+	}
+	return &ModeError{Dst: dst, Mode: mode, Err: chmodErr}
+}
+
+// Move relocates src to dst, renaming it when both are on one device and
+// otherwise copying it and then renaming the finished copy into place (with
+// progress reporting). Neither path replaces an existing destination.
+//
+// A *CleanupError or *ModeError, possibly both joined, means dst is in place.
 func (t *RenameOrCopy) Move(ctx context.Context, src, dst string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -151,32 +235,39 @@ func (t *RenameOrCopy) Move(ctx context.Context, src, dst string) error {
 		return fmt.Errorf("create destination directory: %w", err)
 	}
 
-	// Fail-safe: do not overwrite an existing destination.
+	// Fail fast on an existing destination. publish is what guarantees that
+	// nothing is overwritten.
 	if _, err := os.Stat(dst); err == nil {
 		return fmt.Errorf("%w: %s", ErrDestinationExists, dst)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("stat destination: %w", err)
 	}
 
+	// SameDevice looks at both sides, so rule out a source problem first.
+	if _, err := os.Lstat(src); err != nil {
+		return &sourceError{fmt.Errorf("stat source file: %w", err)}
+	}
 	same, err := paths.SameDevice(src, filepath.Dir(dst))
 	if err != nil {
 		return err
 	}
+	var cleanupErr error
 	if !same {
 		if err := t.copyThenReplace(ctx, src, dst); err != nil {
-			return err
+			var ce *CleanupError
+			if !errors.As(err, &ce) {
+				return err
+			}
+			cleanupErr = err
 		}
 	} else {
 		// Same device: try rename, return any error without fallback.
-		if err := os.Rename(src, dst); err != nil {
+		if err := t.publish(src, dst); err != nil {
 			return err
 		}
 	}
 
-	// Best-effort: the file is already in the library, so a failed chmod is not
-	// worth failing an otherwise-successful move over.
-	_ = os.Chmod(dst, LibraryFileMode) //nolint:gosec // deliberate: see LibraryFileMode
-	return nil
+	return errors.Join(cleanupErr, t.ensureLibraryMode(dst))
 }
 
 func (t *RenameOrCopy) copyThenReplace(ctx context.Context, src, dst string) (retErr error) {
@@ -184,16 +275,18 @@ func (t *RenameOrCopy) copyThenReplace(ctx context.Context, src, dst string) (re
 		return err
 	}
 
-	// Determine total size for progress
-	var total int64 = -1
-	if st, err := os.Stat(src); err == nil && st.Mode().IsRegular() {
-		total = st.Size()
+	// The source's state before copying: its size drives progress, and both
+	// fields are compared afterwards to catch a writer that is still active.
+	before, err := paths.StampFile(src)
+	if err != nil {
+		return &sourceError{fmt.Errorf("stat source file: %w", err)}
 	}
+	total := before.Size
 
 	dir := filepath.Dir(dst)
 	base := filepath.Base(dst)
 
-	// Fail-safe: do not overwrite an existing destination.
+	// Avoid a long copy to a destination that is already taken.
 	if _, err := os.Stat(dst); err == nil {
 		return fmt.Errorf("%w: %s", ErrDestinationExists, dst)
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -211,7 +304,7 @@ func (t *RenameOrCopy) copyThenReplace(ctx context.Context, src, dst string) (re
 	if err != nil {
 		_ = tmpFile.Close()
 		_ = os.Remove(tmp)
-		return fmt.Errorf("open source file: %w", err)
+		return &sourceError{fmt.Errorf("open source file: %w", err)}
 	}
 	defer func() {
 		if err := in.Close(); err != nil && retErr == nil {
@@ -247,6 +340,13 @@ func (t *RenameOrCopy) copyThenReplace(ctx context.Context, src, dst string) (re
 
 	// Structured reporter ticker (intended for progress bars).
 	if t.opts.Reporter != nil {
+		// Clear any in-place progress line however this returns, once no
+		// further update can be emitted.
+		defer func() {
+			stopReporter()
+			t.opts.Reporter.Done()
+		}()
+
 		stopReport = make(chan struct{})
 		reportWG.Go(func() {
 			progressTicker := t.tickerFactory()(t.tickInterval())
@@ -297,7 +397,7 @@ func (t *RenameOrCopy) copyThenReplace(ctx context.Context, src, dst string) (re
 		copied: &copied,
 	}
 
-	_, copyErr := t.copier()(out, cr)
+	written, copyErr := t.copier()(out, cr)
 	syncErr := out.Sync()
 	closeErr := out.Close()
 
@@ -311,15 +411,18 @@ func (t *RenameOrCopy) copyThenReplace(ctx context.Context, src, dst string) (re
 		return fmt.Errorf("close temp file: %w", closeErr)
 	}
 
+	if !before.Unchanged(src) || written != before.Size {
+		return fmt.Errorf("%w: %s", ErrSourceChanged, src)
+	}
+
 	// Publish the temp at the library mode: os.CreateTemp makes it 0o600 and the
-	// rename below makes it visible under its final name at once. Move's chmod
-	// normalizes the mode across both transfer paths, but it runs after this
-	// returns -- and the CleanupError below means dst is already finalized, so
-	// the mode has to be right before the rename rather than after it.
+	// rename below makes it visible under its final name at once. A failure is
+	// ignored here because Move checks the mode of dst afterwards.
 	_ = os.Chmod(tmp, LibraryFileMode) //nolint:gosec // deliberate: see LibraryFileMode
 
-	// Atomic finalize on destination filesystem
-	if err := os.Rename(tmp, dst); err != nil {
+	// Atomic finalize on destination filesystem. The destination may have been
+	// claimed while the copy ran.
+	if err := t.publish(tmp, dst); err != nil {
 		return fmt.Errorf("rename temp file to destination: %w", err)
 	}
 
@@ -334,14 +437,6 @@ func (t *RenameOrCopy) copyThenReplace(ctx context.Context, src, dst string) (re
 
 	// Success: disable deferred temp cleanup.
 	cleanupTmp = false
-
-	// Ensure no further updates can be emitted before the final callback.
-	stopReporter()
-
-	// Clear any in-place progress line.
-	if t.opts.Reporter != nil {
-		t.opts.Reporter.Done()
-	}
 
 	return nil
 }
@@ -359,6 +454,9 @@ func (cr *countReader) Read(p []byte) (int, error) {
 	n, err := cr.r.Read(p)
 	if n > 0 {
 		atomic.AddInt64(cr.copied, int64(n))
+	}
+	if err != nil && err != io.EOF { //nolint:errorlint // io.Copy compares against a bare io.EOF
+		err = &sourceError{err}
 	}
 	return n, err
 }

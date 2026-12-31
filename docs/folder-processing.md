@@ -88,14 +88,45 @@ never fall back to folder-name parsing, even in single-movie mode.
 
 ## Cleanup
 
-Once every file in a folder has moved successfully with no issues, the
-now-empty source folder is sent to Trash. If anything was skipped or failed
--- a stray unparseable file, a subtitle that couldn't be moved, non-media
-files left behind -- the source folder is left in place so nothing is lost.
+Once every file in a folder has moved successfully with no issues, the source
+folder is sent to Trash, along with any other files still in it. If anything
+was skipped or failed -- a stray unparseable file, a duplicate, a subtitle
+that couldn't be moved -- the source folder is left in place.
+
+The folder is also left in place if it holds an unfinished download: a file
+ending in `.part`, `.!qB`, `.crdownload`, or `.aria2` (matched without regard
+to case), or an `.aria2` control file beside the folder. A client that gives unfinished files no such suffix can't be
+detected this way, so enable that option if your client has one.
+
+Media scanning reaches six folders deep. A source folder nested any deeper is
+left in place with a warning that it needs review, since the deeper folders
+were never scanned and may hold unsorted files. The drop-folder run's summary
+line counts such folders separately from files.
+
+## Files still being written
+
+A media file modified less than `drop_settle_duration` ago is left in place and
+reported as possibly still downloading. In a folder, one such file holds back
+the whole folder, so that its files are always named together. That includes a
+recently modified `Episode.mkv.part` or similar. An `.aria2` control file holds
+the folder for as long as it exists.
+
+An older `.part` file does not hold the folder back, so the finished files sort,
+but the folder is left in place. Your client may leave one behind for a file you
+chose not to download; delete the folder by hand once you no longer need it.
+
+This applies to every mode except `--plan`. The daemon tries again on its own;
+otherwise run mintmedia again. A file that changes while it is being copied or
+retitled is also left in place.
+
+A download that stalls for longer than `drop_settle_duration` can still be taken
+for finished, so give unfinished files a suffix such as `.part` if your client
+can.
 
 ## What's ignored
 
 There's no filename-based ignore list (no "sample" or "trailer" detection),
 by design. Filtering is purely by extension: anything not in
 `main_media_extensions` or `associated_file_extensions` -- `.nfo`, images,
-`.txt`, samples, etc. -- is silently left untouched in the source folder.
+`.txt`, samples, etc. -- is silently left in the source folder, and goes to
+Trash with it when the folder is cleaned up.

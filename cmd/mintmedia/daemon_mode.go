@@ -52,6 +52,7 @@ func runDaemonMode(resolved *config.Resolved, proc processor.Processor, logger l
 		ShowsDir:  resolved.DestDirShowsAbs,
 
 		DeferDestinationChecks: resolved.DeferDestinationChecks,
+		SettleDuration:         resolved.DropSettleDuration,
 
 		SoundDone:             defaultSoundDone,
 		DoneNotificationMode:  resolved.DoneNotificationMode,

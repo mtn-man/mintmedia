@@ -271,6 +271,25 @@ func TestProcessDropSummaryLine(t *testing.T) {
 			},
 			want: "INFO     76 files -- 76 sorted (0.043s)",
 		},
+		{
+			name: "folder needing review is not counted as a file",
+			sum: ProcessDropSummary{
+				Applied:           1,
+				FoldersNeedReview: 1,
+				Elapsed:           200 * time.Millisecond,
+			},
+			want: "INFO     1 file -- 1 sorted, 1 folder needs review (0.2s)",
+		},
+		{
+			name: "files and folders needing review are listed separately",
+			sum: ProcessDropSummary{
+				Applied:           2,
+				NeedsReview:       1,
+				FoldersNeedReview: 2,
+				Elapsed:           time.Second,
+			},
+			want: "INFO     3 files -- 2 sorted, 1 needs review, 2 folders need review (1s)",
+		},
 	}
 
 	for _, tt := range tests {

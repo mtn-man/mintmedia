@@ -114,7 +114,7 @@ func validateConfigFields(cfg *Config) (configFields, []error) {
 	}
 
 	// Durations
-	settle := parseDurationFieldMin(&errs, "watch.drop_settle_duration", cfg.Watch.DropSettleDuration, "3s", 500*time.Millisecond)
+	settle := parseDurationFieldMin(&errs, "watch.drop_settle_duration", cfg.Watch.DropSettleDuration, "10s", 500*time.Millisecond)
 	shutdownGrace := parseDurationFieldPositive(&errs, "system.shutdown_grace_duration", cfg.System.ShutdownGraceDuration, "10m")
 	shutdownForce := parseDurationFieldPositive(&errs, "system.shutdown_force_timeout", cfg.System.ShutdownForceTimeout, "15s")
 

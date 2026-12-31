@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -45,6 +46,10 @@ type Daemon struct {
 	// If true, daemon will defer processing until destination
 	// directories exist and are writable.
 	DeferDestinationChecks bool
+
+	// SettleDuration is how long an unfinished media file must go unmodified
+	// before its input is tried again.
+	SettleDuration time.Duration
 
 	// Sounds (best-effort; empty disables)
 	SoundDone string // played after successful APPLIED processing based on DoneNotificationMode
@@ -89,6 +94,10 @@ type Daemon struct {
 	// goroutine, read by the main loop goroutine.
 	deferredRetry chan retryItem
 
+	// internal: hands inputs with unfinished files back to Run's main loop, to
+	// be tried again once quiet. Written by runWorker, read by the main loop.
+	unfinishedRetry chan unfinishedItem
+
 	// internal test seam; defaults to paths.DirWritable when nil.
 	dirWritableFn func(string) bool
 
@@ -101,6 +110,12 @@ type Daemon struct {
 type retryItem struct {
 	path     string
 	category processor.Category
+}
+
+// unfinishedItem is an input waiting on files that may still be being written.
+type unfinishedItem struct {
+	path  string
+	files []string
 }
 
 // workItem is a unit of work queued for the single processing worker.
@@ -173,6 +188,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		d.dirWritableFn = paths.DirWritable
 	}
 	d.deferredRetry = make(chan retryItem, 128)
+	d.unfinishedRetry = make(chan unfinishedItem, 128)
 
 	// Wire media-aware ordering into the watcher's settle batch. The closure
 	// captures ctx so sorting respects daemon shutdown cancellation.
@@ -226,6 +242,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	// already carries the raw path for dispatch.
 	degradedPending := make(map[string]retryItem)
 	var lastWaitLog time.Time
+	unfinished := make(map[string]unfinishedItem)
 
 	retryTick := time.NewTicker(5 * time.Second)
 	defer retryTick.Stop()
@@ -242,6 +259,10 @@ runLoop:
 				return err
 			}
 			d.recoverDegradedDestinations(ctx, workQueue, degradedPending)
+			d.retryUnfinished(ctx, workQueue, unfinished)
+
+		case item := <-d.unfinishedRetry:
+			unfinished[d.inFlight.Key(item.path)] = item
 
 		case item := <-d.deferredRetry:
 			degradedPending[d.inFlight.Key(item.path)] = item
@@ -380,6 +401,27 @@ func (d *Daemon) recoverDegradedDestinations(ctx context.Context, workQueue chan
 	}
 }
 
+// retryUnfinished redispatches each input in unfinished once none of the files
+// it is waiting on is still unfinished, and forgets inputs that are gone. A
+// watcher event alone is not enough: one that arrives while the input is still
+// being processed is dropped.
+func (d *Daemon) retryUnfinished(ctx context.Context, workQueue chan<- workItem, unfinished map[string]unfinishedItem) {
+	stillUnfinished := func(file string) bool {
+		return processor.StillUnfinished(file, d.SettleDuration)
+	}
+	for key, item := range unfinished {
+		if _, err := os.Stat(item.path); err != nil {
+			delete(unfinished, key)
+			continue
+		}
+		if d.inFlight.Is(key) || slices.ContainsFunc(item.files, stillUnfinished) {
+			continue
+		}
+		delete(unfinished, key)
+		d.dispatchToQueue(ctx, workQueue, item.path, key)
+	}
+}
+
 // awaitShutdown blocks until runWorker fully stops, then reports how the
 // shutdown went. jobrunner.Run (invoked per item inside processPath)
 // guarantees runWorker returns within policy.Grace+policy.Force of ctx being
@@ -471,6 +513,7 @@ func (d *Daemon) processPath(ctx context.Context, policy shutdown.Policy, hooks 
 	start := time.Now()
 	jobCtx := context.WithoutCancel(ctx)
 	planner := notify.NewDoneSoundPlanner(d.DoneNotificationMode)
+	var unfinishedFiles []string
 	emit := func(r processor.Result) {
 		dur := time.Since(start).Round(time.Second)
 		start = time.Now()
@@ -486,6 +529,17 @@ func (d *Daemon) processPath(ctx context.Context, policy shutdown.Policy, hooks 
 		if processor.IsSuppressedResult(r) {
 			return
 		}
+		if r.Unfinished {
+			unfinishedFiles = append(unfinishedFiles, r.WaitingOn...)
+			if !r.Repeat {
+				d.logConsoleInfo(
+					logging.EventProcessorInputSkippedUnfinished,
+					resultformat.CompactLine(r, resultformat.CleanName(pth), dur),
+					logging.Fields{"path": pth, "reason": r.Reason},
+				)
+			}
+			return
+		}
 		d.logConsoleInfo(
 			logging.EventProcessorInputSkippedParseError,
 			resultformat.CompactLine(r, resultformat.CleanName(pth), dur),
@@ -496,6 +550,13 @@ func (d *Daemon) processPath(ctx context.Context, policy shutdown.Policy, hooks 
 	_, err := jobrunner.Run(ctx, policy, hooks, d.Proc, pth, emit)
 	if errors.Is(err, jobrunner.ErrAbandoned) {
 		return true
+	}
+
+	if len(unfinishedFiles) > 0 {
+		select {
+		case d.unfinishedRetry <- unfinishedItem{path: pth, files: unfinishedFiles}:
+		case <-ctx.Done():
+		}
 	}
 
 	dur := time.Since(start).Round(time.Second)

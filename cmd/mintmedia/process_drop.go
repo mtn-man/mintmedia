@@ -171,6 +171,9 @@ func processDropFolder(
 			itemStart = time.Now()
 			PrintProcessDropResults([]processor.Result{r}, verbose, dur)
 			summary.Results++
+			if r.FolderNeedsReview {
+				summary.FoldersNeedReview++
+			}
 			if r.Applied {
 				summary.Applied++
 				player.PlayCount(ctx, soundDone, planner.OnAppliedMain())

@@ -52,7 +52,7 @@ const (
 	DefaultConfigPathRel = ".config/" + DefaultConfigSubpath
 
 	// Defaults (opinionated for reliability).
-	defaultDropSettleDuration    = 3 * time.Second
+	defaultDropSettleDuration    = 10 * time.Second
 	defaultShutdownGraceDuration = 10 * time.Minute
 	defaultShutdownForceTimeout  = 15 * time.Second
 
@@ -130,7 +130,7 @@ func Load(configPath string) (*Config, *Resolved, bool, error) {
 	// zero-value checks on cfg.Clipboard, so a config that merely spells out
 	// the (now no-op) defaults still gets flagged. Remove this check, the
 	// Config.Clipboard field, and Resolved.ClipboardSectionDeprecated together
-	// in the release after next.
+	// in v0.3.0.
 	clipboardSectionPresent := md.IsDefined("clipboard")
 
 	applyDefaults(&cfg)

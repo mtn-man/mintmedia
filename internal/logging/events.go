@@ -30,13 +30,17 @@ const (
 	EventProcessorCleanupSkippedAssociatedFailed  Event = "processor.cleanup.skipped.associated.failed"
 	EventProcessorCleanupSkippedDuplicate         Event = "processor.cleanup.skipped.duplicate"
 	EventProcessorCleanupSkippedFailed            Event = "processor.cleanup.skipped.failed"
+	EventProcessorCleanupSkippedIncomplete        Event = "processor.cleanup.skipped.incomplete"
+	EventProcessorCleanupSkippedMaxDepth          Event = "processor.cleanup.skipped.max.depth"
 	EventProcessorCleanupSourceFailed             Event = "processor.cleanup.source.failed"
+	EventProcessorMovePermissionsFailed           Event = "processor.move.permissions.failed"
 	EventProcessorInputMaxDepthNoMedia            Event = "processor.input.max.depth.no.media"
 	EventProcessorInputSkippedInputMissing        Event = "processor.input.skipped.input.missing"
 	EventProcessorInputSkippedParseError          Event = "processor.input.skipped.parse.error"
 	EventProcessorInputSkippedNotMedia            Event = "processor.input.skipped.not.media"
 	EventProcessorInputSkippedNoMainMedia         Event = "processor.input.skipped.no.main.media"
 	EventProcessorInputSkippedDuplicate           Event = "processor.input.skipped.duplicate"
+	EventProcessorInputSkippedUnfinished          Event = "processor.input.skipped.unfinished"
 	EventProcessorMoviePackSkipUnparseable        Event = "processor.movie.pack.skip.unparseable"
 	EventProcessorMovieDuplicateNotice            Event = "processor.movie.duplicate.notice"
 	EventProcessorShowFolderQualifiedGuess        Event = "processor.show.folder.qualified.guess"
@@ -75,13 +79,17 @@ func AllOperationalEvents() []Event {
 		EventProcessorCleanupSkippedAssociatedFailed,
 		EventProcessorCleanupSkippedDuplicate,
 		EventProcessorCleanupSkippedFailed,
+		EventProcessorCleanupSkippedIncomplete,
+		EventProcessorCleanupSkippedMaxDepth,
 		EventProcessorCleanupSourceFailed,
+		EventProcessorMovePermissionsFailed,
 		EventProcessorInputMaxDepthNoMedia,
 		EventProcessorInputSkippedInputMissing,
 		EventProcessorInputSkippedParseError,
 		EventProcessorInputSkippedNotMedia,
 		EventProcessorInputSkippedNoMainMedia,
 		EventProcessorInputSkippedDuplicate,
+		EventProcessorInputSkippedUnfinished,
 		EventProcessorMoviePackSkipUnparseable,
 		EventProcessorMovieDuplicateNotice,
 		EventProcessorShowFolderQualifiedGuess,
@@ -114,6 +122,7 @@ func DefaultHistoryInfoAllowlist() []Event {
 		EventProcessorInputSkippedInputMissing,
 		EventProcessorInputSkippedParseError,
 		EventProcessorInputSkippedDuplicate,
+		EventProcessorInputSkippedUnfinished,
 		EventDaemonTxCleanupRemoved,
 		EventDaemonPathDuplicate,
 		EventDaemonDestinationRecovered,

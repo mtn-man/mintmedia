@@ -1,7 +1,10 @@
 package processor
 
 import (
+	"context"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -15,6 +18,77 @@ func trashHomeDir() (string, error) {
 		return "", fmt.Errorf("resolve home dir: %w", err)
 	}
 	return home, nil
+}
+
+// incompleteDownloadSuffixes are the lowercase suffixes download clients put on
+// files they are still writing, or on the control files that track them.
+var incompleteDownloadSuffixes = []string{".part", ".!qb", ".crdownload", aria2ControlSuffix}
+
+// aria2ControlSuffix marks aria2's control file, which sits beside a download
+// under its final name and is removed once the download completes.
+const aria2ControlSuffix = ".aria2"
+
+// trimIncompleteDownloadSuffix returns name without its incomplete-download
+// suffix, reporting whether it had one.
+func trimIncompleteDownloadSuffix(name string) (string, bool) {
+	lower := strings.ToLower(name)
+	for _, suffix := range incompleteDownloadSuffixes {
+		if strings.HasSuffix(lower, suffix) {
+			return name[:len(name)-len(suffix)], true
+		}
+	}
+	return name, false
+}
+
+// cleanupBlockers is what findCleanupBlockers saw that makes a source folder
+// unsafe to trash. The zero value means nothing was found.
+type cleanupBlockers struct {
+	// incomplete is a file marking an unfinished download.
+	incomplete string
+	// tooDeep is a directory below paths.MaxDepth. Media scanning never looks
+	// inside it, so it may hold files that were never sorted.
+	tooDeep string
+}
+
+// findCleanupBlockers inspects dir before it is trashed, to the same depth that
+// media scanning reaches. It also checks for "<dir>.aria2": aria2 keeps the
+// control file for a multi-file torrent beside its folder rather than inside
+// it. An error means dir could not be fully inspected.
+func findCleanupBlockers(ctx context.Context, dir string) (cleanupBlockers, error) {
+	var found cleanupBlockers
+
+	control := filepath.Clean(dir) + aria2ControlSuffix
+	if _, err := os.Lstat(control); err == nil {
+		found.incomplete = control
+		return found, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return found, fmt.Errorf("check for download control file: %w", err)
+	}
+
+	err := filepath.WalkDir(dir, func(path string, de fs.DirEntry, walkErr error) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if walkErr != nil {
+			return walkErr
+		}
+		if de.IsDir() {
+			if !paths.WithinMaxDepth(dir, path, paths.MaxDepth) {
+				found.tooDeep = path
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if _, marker := trimIncompleteDownloadSuffix(de.Name()); marker {
+			found.incomplete = path
+			return filepath.SkipAll
+		}
+		return nil
+	})
+	if err != nil {
+		return found, fmt.Errorf("inspect source folder: %w", err)
+	}
+	return found, nil
 }
 
 // cleanupSourceDirIfSafe moves inputPath to Trash when it is safe to do so:

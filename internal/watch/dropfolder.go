@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/mtn-man/mintmedia/internal/metadata"
 	"github.com/mtn-man/mintmedia/internal/paths"
 
 	"github.com/fsnotify/fsnotify"
@@ -421,7 +422,7 @@ func (d *DropFolderWatcher) processingRoot(path string) string {
 }
 
 // IsIgnorableDropEntry reports whether name is filesystem noise (e.g. .DS_Store,
-// AppleDouble metadata files) that should be skipped rather than processed.
+// AppleDouble metadata files, tagger temp files) that should be skipped rather than processed.
 func IsIgnorableDropEntry(name string) bool {
 	name = strings.TrimSpace(name)
 	if name == "" {
@@ -434,6 +435,9 @@ func IsIgnorableDropEntry(name string) bool {
 	}
 	// AppleDouble and other dot/underscore metadata files
 	if strings.HasPrefix(name, "._") {
+		return true
+	}
+	if metadata.IsTempFile(name) {
 		return true
 	}
 	return false

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 )
 
 // Category represents Mintmedia's two canonical library targets.
@@ -207,6 +208,23 @@ type Result struct {
 	// where the file's content is already safely in the library. Only
 	// meaningful when Applied is false.
 	NeedsReview bool
+
+	// FolderNeedsReview reports that the source folder was kept for a human to
+	// inspect. It is about the folder, not this file, so it can accompany an
+	// applied result, and at most one result per input folder sets it.
+	FolderNeedsReview bool
+
+	// Unfinished marks a file left in place because it, or other media in its
+	// folder, may still be being written.
+	Unfinished bool
+
+	// WaitingOn lists the files that made this result Unfinished. Its input is
+	// worth trying again once StillUnfinished is false for all of them.
+	WaitingOn []string
+
+	// Repeat marks an Unfinished result for an input already reported by this
+	// processor, so callers can avoid printing it again.
+	Repeat bool
 }
 
 // PlanIssue captures a skipped path and the associated error.
@@ -318,6 +336,11 @@ type Config struct {
 	// trailing the season/episode token in a show's source filename instead
 	// of discarding it. Off by default; see naming.preserve_episode_titles.
 	PreserveEpisodeTitles bool
+
+	// MinSourceAge is how long main media must have gone unmodified before
+	// Apply will move it, or anything else from the same folder. Zero disables
+	// the check.
+	MinSourceAge time.Duration
 }
 
 // NoMainMediaFoundError wraps ErrNoMainMediaFound and carries depth context.
@@ -337,7 +360,7 @@ func (e *NoMainMediaFoundError) Unwrap() error {
 
 // DestinationUnavailableError indicates an operation against a destination
 // directory failed because the destination filesystem itself is the problem
-// (out of space, over quota, or permission denied) rather than an ordinary
+// (full, read-only, disconnected, or permission denied) rather than an ordinary
 // one-off failure. It can surface from either Plan (e.g. resolveShowFolder
 // listing an inaccessible ShowsDir) or Apply (creating a destination
 // directory, or moving a main or associated file). Category identifies which
