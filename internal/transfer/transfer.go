@@ -90,6 +90,8 @@ type RenameOrCopy struct {
 	opts      Options
 	newTicker func(time.Duration) ticker
 	copyFn    func(io.Writer, io.Reader) (int64, error)
+
+	renameNoReplaceFn func(from, to string) error
 }
 
 type ticker interface {
@@ -139,9 +141,19 @@ func (t *RenameOrCopy) copier() func(io.Writer, io.Reader) (int64, error) {
 	return io.Copy
 }
 
-// Move relocates src to dst, attempting os.Rename first and falling back to
-// copy+atomic finalize (with progress reporting) when rename isn't possible,
-// e.g. across filesystems/devices.
+// publish renames from to to, refusing to replace an existing file (see
+// publishNoReplace).
+func (t *RenameOrCopy) publish(from, to string) error {
+	native := t.renameNoReplaceFn
+	if native == nil {
+		native = renameNoReplace
+	}
+	return publishNoReplace(from, to, native)
+}
+
+// Move relocates src to dst, renaming it when both are on one device and
+// otherwise copying it and then renaming the finished copy into place (with
+// progress reporting). Neither path replaces an existing destination.
 func (t *RenameOrCopy) Move(ctx context.Context, src, dst string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -151,7 +163,8 @@ func (t *RenameOrCopy) Move(ctx context.Context, src, dst string) error {
 		return fmt.Errorf("create destination directory: %w", err)
 	}
 
-	// Fail-safe: do not overwrite an existing destination.
+	// Fail fast on an existing destination. publish is what guarantees that
+	// nothing is overwritten.
 	if _, err := os.Stat(dst); err == nil {
 		return fmt.Errorf("%w: %s", ErrDestinationExists, dst)
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -168,7 +181,7 @@ func (t *RenameOrCopy) Move(ctx context.Context, src, dst string) error {
 		}
 	} else {
 		// Same device: try rename, return any error without fallback.
-		if err := os.Rename(src, dst); err != nil {
+		if err := t.publish(src, dst); err != nil {
 			return err
 		}
 	}
@@ -193,7 +206,7 @@ func (t *RenameOrCopy) copyThenReplace(ctx context.Context, src, dst string) (re
 	dir := filepath.Dir(dst)
 	base := filepath.Base(dst)
 
-	// Fail-safe: do not overwrite an existing destination.
+	// Avoid a long copy to a destination that is already taken.
 	if _, err := os.Stat(dst); err == nil {
 		return fmt.Errorf("%w: %s", ErrDestinationExists, dst)
 	} else if !errors.Is(err, os.ErrNotExist) {
@@ -247,6 +260,13 @@ func (t *RenameOrCopy) copyThenReplace(ctx context.Context, src, dst string) (re
 
 	// Structured reporter ticker (intended for progress bars).
 	if t.opts.Reporter != nil {
+		// Clear any in-place progress line however this returns, once no
+		// further update can be emitted.
+		defer func() {
+			stopReporter()
+			t.opts.Reporter.Done()
+		}()
+
 		stopReport = make(chan struct{})
 		reportWG.Go(func() {
 			progressTicker := t.tickerFactory()(t.tickInterval())
@@ -318,8 +338,9 @@ func (t *RenameOrCopy) copyThenReplace(ctx context.Context, src, dst string) (re
 	// the mode has to be right before the rename rather than after it.
 	_ = os.Chmod(tmp, LibraryFileMode) //nolint:gosec // deliberate: see LibraryFileMode
 
-	// Atomic finalize on destination filesystem
-	if err := os.Rename(tmp, dst); err != nil {
+	// Atomic finalize on destination filesystem. The destination may have been
+	// claimed while the copy ran.
+	if err := t.publish(tmp, dst); err != nil {
 		return fmt.Errorf("rename temp file to destination: %w", err)
 	}
 
@@ -334,14 +355,6 @@ func (t *RenameOrCopy) copyThenReplace(ctx context.Context, src, dst string) (re
 
 	// Success: disable deferred temp cleanup.
 	cleanupTmp = false
-
-	// Ensure no further updates can be emitted before the final callback.
-	stopReporter()
-
-	// Clear any in-place progress line.
-	if t.opts.Reporter != nil {
-		t.opts.Reporter.Done()
-	}
 
 	return nil
 }

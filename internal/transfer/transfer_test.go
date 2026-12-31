@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -434,6 +436,100 @@ func TestCopyThenReplace_CleanupError(t *testing.T) {
 	if perm := st.Mode().Perm(); perm != LibraryFileMode {
 		t.Fatalf("destination mode = %o, want %o -- a CleanupError still finalizes dst, so it must carry the library mode",
 			perm, LibraryFileMode)
+	}
+}
+
+func TestCopyThenReplace_DestinationCreatedDuringCopy(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	src := filepath.Join(root, "src.mkv")
+	dst := filepath.Join(root, "dst.mkv")
+	writeFile(t, src, "ours")
+
+	xfer := NewRenameOrCopy(Options{})
+	xfer.copyFn = func(w io.Writer, r io.Reader) (int64, error) {
+		n, err := io.Copy(w, r)
+		writeFile(t, dst, "theirs")
+		return n, err
+	}
+
+	err := xfer.copyThenReplace(context.Background(), src, dst)
+	if !IsDestinationExists(err) {
+		t.Fatalf("copyThenReplace error = %v, want ErrDestinationExists", err)
+	}
+	for path, want := range map[string]string{dst: "theirs", src: "ours"} {
+		got, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatalf("read %s: %v", path, err)
+		}
+		if string(got) != want {
+			t.Fatalf("%s holds %q, want %q", filepath.Base(path), got, want)
+		}
+	}
+	if leftovers, _ := filepath.Glob(dst + ".partial.*"); len(leftovers) != 0 {
+		t.Fatalf("temp files left behind: %v", leftovers)
+	}
+}
+
+func TestRenameNoReplace_RefusesExistingDestination(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	src := filepath.Join(root, "src.mkv")
+	dst := filepath.Join(root, "dst.mkv")
+	writeFile(t, src, "ours")
+	writeFile(t, dst, "theirs")
+
+	// The native call itself, past the early existence checks.
+	if err := renameNoReplace(src, dst); !errors.Is(err, fs.ErrExist) {
+		t.Fatalf("renameNoReplace error = %v, want fs.ErrExist", err)
+	}
+	if got, err := os.ReadFile(dst); err != nil || string(got) != "theirs" {
+		t.Fatalf("dst = %q, %v, want it untouched", got, err)
+	}
+}
+
+func TestPublishNoReplace_Fallback(t *testing.T) {
+	t.Parallel()
+
+	for _, unsupported := range []error{syscall.ENOTSUP, syscall.ENOSYS, syscall.EINVAL} {
+		t.Run(unsupported.Error(), func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			src := filepath.Join(root, "src.mkv")
+			dst := filepath.Join(root, "dst.mkv")
+			writeFile(t, src, "ours")
+			native := func(string, string) error { return unsupported }
+
+			if err := publishNoReplace(src, dst, native); err != nil {
+				t.Fatalf("publishNoReplace error: %v", err)
+			}
+			if got, err := os.ReadFile(dst); err != nil || string(got) != "ours" {
+				t.Fatalf("dst = %q, %v, want the moved file", got, err)
+			}
+
+			writeFile(t, src, "second")
+			if err := publishNoReplace(src, dst, native); !IsDestinationExists(err) {
+				t.Fatalf("publishNoReplace error = %v, want ErrDestinationExists", err)
+			}
+			if got, err := os.ReadFile(dst); err != nil || string(got) != "ours" {
+				t.Fatalf("dst = %q, %v, want it untouched", got, err)
+			}
+		})
+	}
+}
+
+func TestPublishNoReplace_OtherErrorsKeepErrno(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	src := filepath.Join(root, "src.mkv")
+	writeFile(t, src, "ours")
+
+	err := publishNoReplace(src, filepath.Join(root, "dst.mkv"), func(string, string) error { return syscall.EACCES })
+	if !IsDestinationUnavailable(err) {
+		t.Fatalf("publishNoReplace error = %v, want a destination-unavailable error", err)
+	}
+	if _, statErr := os.Stat(src); statErr != nil {
+		t.Fatalf("source missing after a failed publish: %v", statErr)
 	}
 }
 
