@@ -177,7 +177,7 @@ func applyOne(ctx context.Context, p *processorImpl, pl Plan, assocFailedByInput
 	// .mmtag-tmp-* path, but the deferred cleanupTaggedTmp() below still
 	// clears it -- rare double-fault, not a leak.
 	if err := p.xfer.Move(ctx, mainSource, pl.DestMainPath); err != nil {
-		if !handleCleanupError(p, err, "main", mainSource, pl.DestMainPath) {
+		if !handlePostMoveError(p, err, "main", mainSource, pl.DestMainPath) {
 			if transfer.IsDestinationUnavailable(err) {
 				return Result{Plan: pl}, &DestinationUnavailableError{Category: pl.Category, Err: err}
 			}
@@ -259,7 +259,7 @@ func applyOne(ctx context.Context, p *processorImpl, pl Plan, assocFailedByInput
 			return appliedResult(pl), fmt.Errorf("create associated dest dir %q: %w", filepath.Dir(mv.Dest), err)
 		}
 		if err := p.xfer.Move(ctx, mv.Source, mv.Dest); err != nil {
-			if handleCleanupError(p, err, "associated", mv.Source, mv.Dest) {
+			if handlePostMoveError(p, err, "associated", mv.Source, mv.Dest) {
 				logHistoryInfo(p, logging.EventProcessorMoveAssociatedApplied, logging.Fields{
 					"src":      mv.Source,
 					"dst":      mv.Dest,
@@ -407,16 +407,17 @@ func skipDuplicateResult(p *processorImpl, pl Plan, duplicateSkippedByInput map[
 	return Result{Plan: pl, Applied: false, Handled: true, Reason: reason, NeedsReview: isReview}
 }
 
-func handleCleanupError(p *processorImpl, err error, kind, src, dst string) bool {
+// handlePostMoveError warns about a problem that arose after dst was finalized
+// (a source left behind, or permissions not set) and reports whether err was
+// only that. The move itself succeeded, so the caller carries on.
+func handlePostMoveError(p *processorImpl, err error, kind, src, dst string) bool {
 	var ce *transfer.CleanupError
-	if !errors.As(err, &ce) {
-		return false
-	}
+	var me *transfer.ModeError
+	isCleanup := errors.As(err, &ce)
+	isMode := errors.As(err, &me)
 
-	logSrc := src
-	logDst := dst
-	logErr := err
-	if ce != nil {
+	if isCleanup {
+		logSrc, logDst, logErr := src, dst, err
 		if ce.Src != "" {
 			logSrc = ce.Src
 		}
@@ -426,18 +427,18 @@ func handleCleanupError(p *processorImpl, err error, kind, src, dst string) bool
 		if ce.Err != nil {
 			logErr = ce.Err
 		}
+		logWarn(p, logging.EventProcessorCleanupSourceFailed,
+			fmt.Sprintf("WARNING  %s source not removed: %s -- %v", kind, logSrc, logErr),
+			logErr,
+			logging.Fields{"cleanup_kind": kind, "src": logSrc, "dst": logDst})
 	}
 
-	logWarn(
-		p,
-		logging.EventProcessorCleanupSourceFailed,
-		fmt.Sprintf("WARNING  %s source not removed: %s -- %v", kind, logSrc, logErr),
-		logErr,
-		logging.Fields{
-			"cleanup_kind": kind,
-			"src":          logSrc,
-			"dst":          logDst,
-		},
-	)
-	return true
+	if isMode {
+		logWarn(p, logging.EventProcessorMovePermissionsFailed,
+			fmt.Sprintf("WARNING  permissions not set on %s (left at %04o); a media server may not be able to read it -- %v", dst, me.Mode, me.Err),
+			me.Err,
+			logging.Fields{"dst": dst, "mode": fmt.Sprintf("%04o", me.Mode)})
+	}
+
+	return isCleanup || isMode
 }

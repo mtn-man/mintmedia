@@ -33,6 +33,7 @@ const (
 	EventProcessorCleanupSkippedIncomplete        Event = "processor.cleanup.skipped.incomplete"
 	EventProcessorCleanupSkippedMaxDepth          Event = "processor.cleanup.skipped.max.depth"
 	EventProcessorCleanupSourceFailed             Event = "processor.cleanup.source.failed"
+	EventProcessorMovePermissionsFailed           Event = "processor.move.permissions.failed"
 	EventProcessorInputMaxDepthNoMedia            Event = "processor.input.max.depth.no.media"
 	EventProcessorInputSkippedInputMissing        Event = "processor.input.skipped.input.missing"
 	EventProcessorInputSkippedParseError          Event = "processor.input.skipped.parse.error"
@@ -81,6 +82,7 @@ func AllOperationalEvents() []Event {
 		EventProcessorCleanupSkippedIncomplete,
 		EventProcessorCleanupSkippedMaxDepth,
 		EventProcessorCleanupSourceFailed,
+		EventProcessorMovePermissionsFailed,
 		EventProcessorInputMaxDepthNoMedia,
 		EventProcessorInputSkippedInputMissing,
 		EventProcessorInputSkippedParseError,

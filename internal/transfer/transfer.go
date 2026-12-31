@@ -37,6 +37,21 @@ func IsDestinationUnavailable(err error) bool {
 // whether src and dst happen to share a filesystem.
 const LibraryFileMode = 0o644
 
+// ModeError indicates the destination is finalized but could not be given
+// LibraryFileMode, leaving it unreadable to group or others. Callers may treat
+// this as a warning and continue.
+type ModeError struct {
+	Dst  string
+	Mode os.FileMode // permissions dst was left with
+	Err  error
+}
+
+func (e *ModeError) Error() string {
+	return fmt.Sprintf("set permissions on %s (left at %04o): %v", e.Dst, e.Mode, e.Err)
+}
+
+func (e *ModeError) Unwrap() error { return e.Err }
+
 // ErrDestinationExists is wrapped into the error Move returns when it
 // refuses to overwrite an existing destination file.
 var ErrDestinationExists = errors.New("destination already exists")
@@ -96,6 +111,7 @@ type RenameOrCopy struct {
 	copyFn    func(io.Writer, io.Reader) (int64, error)
 
 	renameNoReplaceFn func(from, to string) error
+	chmodFn           func(string, os.FileMode) error
 }
 
 type ticker interface {
@@ -155,9 +171,34 @@ func (t *RenameOrCopy) publish(from, to string) error {
 	return publishNoReplace(from, to, native)
 }
 
+// ensureLibraryMode gives dst LibraryFileMode. A failed chmod is reported only
+// if it matters: a file group and others can already read is left alone.
+func (t *RenameOrCopy) ensureLibraryMode(dst string) error {
+	chmod := t.chmodFn
+	if chmod == nil {
+		chmod = os.Chmod
+	}
+	chmodErr := chmod(dst, LibraryFileMode)
+	if chmodErr == nil {
+		return nil
+	}
+
+	const othersRead = 0o044
+	var mode os.FileMode
+	if st, err := os.Stat(dst); err == nil {
+		mode = st.Mode().Perm()
+	}
+	if mode&othersRead == othersRead {
+		return nil
+	}
+	return &ModeError{Dst: dst, Mode: mode, Err: chmodErr}
+}
+
 // Move relocates src to dst, renaming it when both are on one device and
 // otherwise copying it and then renaming the finished copy into place (with
 // progress reporting). Neither path replaces an existing destination.
+//
+// A *CleanupError or *ModeError, possibly both joined, means dst is in place.
 func (t *RenameOrCopy) Move(ctx context.Context, src, dst string) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -179,9 +220,14 @@ func (t *RenameOrCopy) Move(ctx context.Context, src, dst string) error {
 	if err != nil {
 		return err
 	}
+	var cleanupErr error
 	if !same {
 		if err := t.copyThenReplace(ctx, src, dst); err != nil {
-			return err
+			var ce *CleanupError
+			if !errors.As(err, &ce) {
+				return err
+			}
+			cleanupErr = err
 		}
 	} else {
 		// Same device: try rename, return any error without fallback.
@@ -190,10 +236,7 @@ func (t *RenameOrCopy) Move(ctx context.Context, src, dst string) error {
 		}
 	}
 
-	// Best-effort: the file is already in the library, so a failed chmod is not
-	// worth failing an otherwise-successful move over.
-	_ = os.Chmod(dst, LibraryFileMode) //nolint:gosec // deliberate: see LibraryFileMode
-	return nil
+	return errors.Join(cleanupErr, t.ensureLibraryMode(dst))
 }
 
 func (t *RenameOrCopy) copyThenReplace(ctx context.Context, src, dst string) (retErr error) {
@@ -342,10 +385,8 @@ func (t *RenameOrCopy) copyThenReplace(ctx context.Context, src, dst string) (re
 	}
 
 	// Publish the temp at the library mode: os.CreateTemp makes it 0o600 and the
-	// rename below makes it visible under its final name at once. Move's chmod
-	// normalizes the mode across both transfer paths, but it runs after this
-	// returns -- and the CleanupError below means dst is already finalized, so
-	// the mode has to be right before the rename rather than after it.
+	// rename below makes it visible under its final name at once. A failure is
+	// ignored here because Move checks the mode of dst afterwards.
 	_ = os.Chmod(tmp, LibraryFileMode) //nolint:gosec // deliberate: see LibraryFileMode
 
 	// Atomic finalize on destination filesystem. The destination may have been

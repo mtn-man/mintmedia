@@ -559,6 +559,49 @@ func TestCopyThenReplace_SourceChangedDuringCopy(t *testing.T) {
 	}
 }
 
+func TestMove_ChmodFailure(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name     string
+		mode     os.FileMode
+		wantWarn bool
+	}{
+		{name: "left unreadable to others", mode: 0o600, wantWarn: true},
+		{name: "left unreadable outside the group", mode: 0o640, wantWarn: true},
+		{name: "already readable", mode: 0o664, wantWarn: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			root := t.TempDir()
+			src := filepath.Join(root, "src.mkv")
+			dst := filepath.Join(root, "dst.mkv")
+			writeFile(t, src, "x")
+			if err := os.Chmod(src, tc.mode); err != nil {
+				t.Fatalf("chmod src: %v", err)
+			}
+			xfer := NewRenameOrCopy(Options{})
+			xfer.chmodFn = func(string, os.FileMode) error { return syscall.EPERM }
+
+			err := xfer.Move(context.Background(), src, dst)
+
+			var me *ModeError
+			if got := errors.As(err, &me); got != tc.wantWarn {
+				t.Fatalf("Move error = %v, want ModeError = %v", err, tc.wantWarn)
+			}
+			if tc.wantWarn && (me.Mode != tc.mode || me.Dst != dst) {
+				t.Fatalf("ModeError = %+v", me)
+			}
+			if !tc.wantWarn && err != nil {
+				t.Fatalf("Move error = %v, want nil", err)
+			}
+			if _, err := os.Stat(dst); err != nil {
+				t.Fatalf("destination missing: %v", err)
+			}
+		})
+	}
+}
+
 // --- humanBytes ---
 
 func TestHumanBytes(t *testing.T) {

@@ -549,6 +549,39 @@ func setModTime(t *testing.T, path string, offset time.Duration) {
 	}
 }
 
+// modeErrorTransferer moves the file, then reports that its mode was not set.
+type modeErrorTransferer struct{}
+
+func (modeErrorTransferer) Move(_ context.Context, src, dst string) error {
+	if err := os.Rename(src, dst); err != nil {
+		return err
+	}
+	return &transfer.ModeError{Dst: dst, Mode: 0o600, Err: syscall.EPERM}
+}
+
+func TestApply_ModeFailureIsNonFatal(t *testing.T) {
+	t.Parallel()
+
+	p := newTestProcessorWithExecDeps(t)
+	p.xfer = modeErrorTransferer{}
+	src := filepath.Join(p.cfg.DropFolder, "Deadwood.S01E01.mkv")
+	writeFile(t, src, "episode")
+
+	pl, err := planOne(t, p, src)
+	if err != nil {
+		t.Fatalf("Plan() error: %v", err)
+	}
+	// ModeError wraps a permission error, which must not be taken to mean the
+	// destination is unavailable.
+	results, err := p.Apply(context.Background(), []Plan{pl})
+	if err != nil {
+		t.Fatalf("Apply() error: %v", err)
+	}
+	if !results[0].Applied {
+		t.Fatalf("result = %+v, want applied", results[0])
+	}
+}
+
 func TestApply_MainMoveCleanupFailureIsNonFatal(t *testing.T) {
 	t.Parallel()
 	p := newTestProcessorWithExecDeps(t)
